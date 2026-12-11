@@ -86,7 +86,9 @@ struct UsbAudioContext {
     uint8_t *transferBuffer;
     int32_t transferBufferCapacity;
 
-    int64_t framesWritten;
+    /** Whole PCM frames accepted by USBDEVFS_SUBMITURB since the last reset. */
+    std::atomic<int64_t> framesWritten;
+    std::atomic<bool> writeFailed;
     bool interfaceClaimed;
 
     // ── Ring buffer ─────────────────────────────────────────────
@@ -119,10 +121,8 @@ struct UsbAudioContext {
     double calibratedFpmf;
 
     /**
-     * Residual buffer for bytes that didn't align to a complete frame
-     * at the end of a write() call. Prepended to the next call's data
-     * to avoid micro-discontinuities (pops) at buffer boundaries.
-     * Max size = bytesPerFrame - 1 (e.g., 7 bytes for 32-bit stereo).
+     * Whole PCM frames not yet sufficient for a full URB. Prepended on the
+     * next write, submitted at EOS, or discarded on a seek.
      */
     uint8_t residualBuffer[USB_AUDIO_URB_BUFFER_SIZE];
     int residualBytes;
@@ -198,7 +198,10 @@ struct UsbAudioContext {
  * Submit PCM data (already in the target bit depth) to the USB pipeline.
  * Blocks when the URB ring is full (natural backpressure from DAC clock).
  */
-void submitPcmToUrbs(UsbAudioContext *ctx, const uint8_t *pcmData, int totalBytes);
+bool submitPcmToUrbs(UsbAudioContext *ctx, const uint8_t *pcmData, int totalBytes);
+/** Submit the final whole frames and wait for the audio ring to finish. */
+bool finishUsbAudio(UsbAudioContext *ctx);
+bool flushUsbAudio(UsbAudioContext *ctx);
 
 /** 16-bit → 32-bit: shift left 16. */
 void padInt16ToInt32(const uint8_t *src, uint8_t *dst, int numSamples);

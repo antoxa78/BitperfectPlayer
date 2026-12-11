@@ -1,6 +1,5 @@
 package com.example.bitperfectplayer
 
-import android.content.Context
 import android.net.Uri
 import android.util.Log
 import androidx.annotation.OptIn
@@ -74,7 +73,6 @@ class WavPackExtractor(
 
     // ── decoder ────────────────────────────────────────────────────────────
     private var ctx: WavpackContext? = null
-    private var ctxStream: DataInputStream? = null
 
     /** Config of the first open, replayed onto decoders reopened mid-file. */
     private var savedConfig: WavpackConfig? = null
@@ -137,19 +135,23 @@ class WavPackExtractor(
         // Land on the sample a seek asked for, if we are not already past it.
         val target = pendingSample
         if (target >= 0) {
-            pendingSample = -1L
             while (WavpackUtils.WavpackGetSampleIndex(c) < target) {
-                val want = unpackRequest(c).toLong()
+                val remaining = target - WavpackUtils.WavpackGetSampleIndex(c)
+                val want = minOf(unpackRequest().toLong(), remaining)
                 val got = WavpackUtils.WavpackUnpackSamples(c, decodeBuf, want)
-                if (got <= 0) break
+                if (got <= 0) {
+                    c.error_message?.let { throw it }
+                    return Extractor.RESULT_END_OF_INPUT
+                }
                 blockRemaining -= got
             }
+            pendingSample = -1L
         }
 
         // WavpackGetSampleIndex is the absolute index of the next sample to be returned,
         // including after a mid-file reopen, so it doubles as the timeline position.
         val startIndex = WavpackUtils.WavpackGetSampleIndex(c)
-        val n = WavpackUtils.WavpackUnpackSamples(c, decodeBuf, unpackRequest(c).toLong())
+        val n = WavpackUtils.WavpackUnpackSamples(c, decodeBuf, unpackRequest().toLong())
         if (n <= 0) {
             // A zero return normally means the end of the file, but only trust it once the
             // sample count agrees: retrying costs nothing and a premature end would cut
@@ -190,7 +192,7 @@ class WavPackExtractor(
         if (timeUs < 0 || sampleRate <= 0) return
         val sample = timeUs * sampleRate / 1_000_000L
         val c = ctx ?: return
-        if (sample <= 0 || WavpackUtils.WavpackGetSampleIndex(c) == sample) {
+        if (WavpackUtils.WavpackGetSampleIndex(c) == sample) {
             pendingSeekTimeUs = -1L
             return
         }
@@ -236,14 +238,14 @@ class WavPackExtractor(
         }
         if (c == null) throw ParserException.createForMalformedContainer("not a WavPack stream", null)
 
-        ctx = c
-        ctxStream = data
+        if (c.error) throw c.error_message ?: ParserException.createForMalformedContainer("Invalid WavPack block", null)
 
         sampleRate = WavpackUtils.WavpackGetSampleRate(c).toInt()
         channels = WavpackUtils.WavpackGetNumChannels(c)
         bytesPerSample = WavpackUtils.WavpackGetBytesPerSample(c)
         val bits = WavpackUtils.WavpackGetBitsPerSample(c)
-        totalSamples = WavpackUtils.WavpackGetNumSamples(c)
+        // A later block need not repeat the total from the first one.
+        if (atByte == 0L || totalSamples <= 0L) totalSamples = WavpackUtils.WavpackGetNumSamples(c)
         floatData = (index.firstFlags and FLAG_FLOAT_DATA) != 0 || c.config.float_norm_exp != 0
 
         if (sampleRate <= 0 || channels <= 0 || channels > MAX_CHANNELS || bytesPerSample !in 1..4) {
@@ -271,6 +273,7 @@ class WavPackExtractor(
         if (decodeBuf.size < CHUNK_FRAMES * channels) decodeBuf = IntArray(CHUNK_FRAMES * channels)
         blockRemaining = 0L
         emptyReads = 0
+        ctx = c
         Log.i(
             TAG,
             "opened at byte $atByte: $sampleRate Hz, $channels ch, $bits bit, " +
@@ -282,7 +285,6 @@ class WavPackExtractor(
     private fun closeDecoder() {
         ctx?.let { runCatching { WavpackUtils.WavpackCloseFile(it) } }
         ctx = null
-        ctxStream = null
         blockRemaining = 0L
     }
 
@@ -297,7 +299,7 @@ class WavPackExtractor(
      * counter meaningful; it is not load-bearing here, but it is the only integrity signal
      * the library offers, so it is worth keeping honest.
      */
-    private fun unpackRequest(c: WavpackContext): Int {
+    private fun unpackRequest(): Int {
         if (blockRemaining <= 0L) {
             // Unknown until a block header has gone past; leave it unset and stay capped
             // by the buffer size alone.
@@ -445,9 +447,10 @@ class WavPackExtractor(
  */
 @OptIn(UnstableApi::class)
 internal class WavPackProgressiveMediaExtractor(
-    private val access: SacdRandomAccess,
+    private val openAccess: () -> SacdRandomAccess,
 ) : ProgressiveMediaExtractor {
 
+    private var access: SacdRandomAccess? = null
     private var extractor: WavPackExtractor? = null
     private var input: ExtractorInput? = null
     private var inputPosition = 0L
@@ -461,10 +464,12 @@ internal class WavPackProgressiveMediaExtractor(
         length: Long,
         output: ExtractorOutput,
     ) {
+        check(!released)
         input = DefaultExtractorInput(dataReader, position, length)
         inputPosition = position
         if (extractor == null) {
-            extractor = WavPackExtractor(access).also { it.init(output) }
+            val reader = access ?: openAccess().also { access = it }
+            extractor = WavPackExtractor(reader).also { it.init(output) }
         }
     }
 
@@ -474,7 +479,8 @@ internal class WavPackProgressiveMediaExtractor(
         extractor?.release()
         extractor = null
         input = null
-        try { access.close() } catch (_: Exception) {}
+        try { access?.close() } catch (_: Exception) {}
+        access = null
     }
 
     override fun disableSeekingOnMp3Streams() {
@@ -501,6 +507,7 @@ internal class WavPackProgressiveMediaExtractor(
 /** WavPack block header facts, parsed from a 32-byte header. */
 internal object WavPackFormat {
     const val HEADER_SIZE = 32
+    const val INITIAL_BLOCK = 0x800
 
     fun isWvpkMagic(b: ByteArray, off: Int): Boolean =
         b[off] == 'w'.code.toByte() && b[off + 1] == 'v'.code.toByte() &&
@@ -557,7 +564,7 @@ internal class BlockIndexTracker {
      */
     fun record(blockIndex: Long, bytePos: Long, blockSamples: Long, flags: Int) {
         if (count == 0) firstFlags = flags
-        if (blockSamples <= 0L) return
+        if (blockSamples <= 0L || flags and WavPackFormat.INITIAL_BLOCK == 0) return
         if (count > 0 && bytePos <= pos[count - 1]) return   // already covered
         if (count == pos.size) {
             pos = pos.copyOf(count * 2)
@@ -680,8 +687,9 @@ internal class BlockIndexTracker {
         val next = ByteArray(WavPackFormat.HEADER_SIZE)
         while (at < end) {
             val want = minOf(window.size.toLong(), end - at).toInt()
-            if (access.read(at, window, want) < 4) return null
-            for (i in 0..want - 4) {
+            val read = access.read(at, window, want)
+            if (read < 4) return null
+            for (i in 0..read - 4) {
                 if (window[i] != 'w'.code.toByte() || window[i + 1] != 'v'.code.toByte() ||
                     window[i + 2] != 'p'.code.toByte() || window[i + 3] != 'k'.code.toByte()
                 ) continue
@@ -689,9 +697,11 @@ internal class BlockIndexTracker {
                 if (access.read(candidate, cur, WavPackFormat.HEADER_SIZE) < WavPackFormat.HEADER_SIZE) {
                     return null
                 }
-                if (!isBlockHeader(cur)) continue
+                if (!isBlockHeader(cur) || WavPackFormat.blockSamples(cur) == 0L ||
+                    WavPackFormat.flags(cur) and WavPackFormat.INITIAL_BLOCK == 0) continue
                 val after = candidate + WavPackFormat.totalBlockSize(cur)
-                if (fileLength > 0 && after >= fileLength) return candidate   // final block
+                if (fileLength > 0 && after > fileLength) continue
+                if (after == fileLength) return candidate   // final block
                 if (access.read(after, next, WavPackFormat.HEADER_SIZE) < WavPackFormat.HEADER_SIZE) {
                     return candidate   // ran into the end: this can only be the last block
                 }
@@ -703,7 +713,7 @@ internal class BlockIndexTracker {
                 if (!isBlockHeader(next)) continue
                 if (WavPackFormat.blockIndex(next) >= WavPackFormat.blockIndex(cur)) return candidate
             }
-            at += (want - 3)     // 3 bytes of overlap, in case a magic straddles chunks
+            at += (read - 3)     // 3 bytes of overlap, in case a magic straddles chunks
         }
         return null
     }

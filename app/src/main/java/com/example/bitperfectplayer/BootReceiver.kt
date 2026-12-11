@@ -22,6 +22,10 @@ class BootReceiver : BroadcastReceiver() {
             Log.i("BootReceiver", "MPD autostart disabled (autostart=$autostart enabled=$enabled)")
             return
         }
+        if (Build.VERSION.SDK_INT >= 35) {
+            Log.i("BootReceiver", "MPD startup deferred until the player is opened")
+            return
+        }
         Log.i("BootReceiver", "Starting PlaybackService for MPD autostart")
         val svc = Intent(context, PlaybackService::class.java)
         try {

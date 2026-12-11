@@ -52,19 +52,22 @@ object PlaylistParser {
     fun parseM3uFromStream(inputStream: InputStream, basePath: String? = null): List<MediaItem> {
         val items = mutableListOf<MediaItem>()
         try {
-            val reader = BufferedReader(InputStreamReader(inputStream))
+            val reader = playlistReader(inputStream) ?: return emptyList()
             var line: String?
             var currentTitle: String? = null
 
+            var lines = 0
             while (reader.readLine().also { line = it } != null) {
+                if (++lines > 65536 || items.size >= 10000) return emptyList()
                 val trimmed = line?.trim()?.removePrefix("\uFEFF") ?: continue
                 if (trimmed.isEmpty()) continue
 
                 if (trimmed.startsWith("#EXTINF:")) {
-                    // Attributes (tvg-id=..., tvg-logo=..., group-title=...) sit between
-                    // the duration and the actual title, so the title starts after the
-                    // LAST comma — indexOf(',') would pollute it with the attributes.
-                    val comma = trimmed.lastIndexOf(',')
+                    var quoted = false
+                    val comma = trimmed.indexOfFirst { ch ->
+                        if (ch == '"') quoted = !quoted
+                        ch == ',' && !quoted
+                    }
                     if (comma != -1) currentTitle = trimmed.substring(comma + 1).trim()
                 } else if (!trimmed.startsWith("#")) {
                     // Normalise Windows path separators
@@ -98,18 +101,22 @@ object PlaylistParser {
     fun parsePlsFromStream(inputStream: InputStream, basePath: String? = null): List<MediaItem> {
         val items = mutableListOf<MediaItem>()
         try {
-            val reader = BufferedReader(InputStreamReader(inputStream))
+            val reader = playlistReader(inputStream) ?: return emptyList()
             val props  = linkedMapOf<String, String>()
             var line: String?
+            var lines = 0
             while (reader.readLine().also { line = it } != null) {
+                if (++lines > 65536) return emptyList()
                 val trimmed = line?.trim()?.removePrefix("\uFEFF") ?: continue
                 if (trimmed.isEmpty() || trimmed.startsWith("[")) continue
                 val eq = trimmed.indexOf('=')
                 if (eq != -1) props[trimmed.substring(0, eq).trim().lowercase()] = trimmed.substring(eq + 1).trim()
             }
 
-            val count = props.remove("numberofentries")?.toIntOrNull() ?: 0
-            for (i in 1..count) {
+            val indices = props.keys.filter { it.startsWith("file") }
+                .mapNotNull { it.substring(4).toIntOrNull() }.filter { it > 0 }.sorted()
+            if (indices.size > 10000) return emptyList()
+            for (i in indices) {
                 val file = props.remove("file$i") ?: continue
                 val normalizedPath = file.replace("\\", "/")
                 val itemUriString  = resolveRelativePath(normalizedPath, basePath)
@@ -141,6 +148,9 @@ object PlaylistParser {
 
     /** CUE sheets are a few KB; anything far larger is not a CUE sheet. */
     private const val MAX_CUE_BYTES = 1 shl 20
+
+    private fun playlistReader(input: InputStream): BufferedReader? =
+        readCapped(input, 4 shl 20)?.inputStream()?.bufferedReader()
 
     /**
      * Expands a CUE sheet into one clipped [MediaItem] per audio track.
@@ -211,7 +221,7 @@ object PlaylistParser {
     private fun resolveRelativePath(path: String, basePath: String?): String {
         if (basePath == null || path.contains("://") || path.startsWith("/")) return path
         return when {
-            basePath.contains("%2F") && !basePath.startsWith("file://") -> {
+            basePath.contains("%2F") && !basePath.startsWith("file://") && !SmbUris.isSmb(basePath) -> {
                 val encoded = Uri.encode(path).replace("/", "%2F")
                 if (basePath.endsWith("%2F")) "$basePath$encoded" else "$basePath%2F$encoded"
             }

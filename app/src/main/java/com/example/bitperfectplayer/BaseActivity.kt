@@ -30,6 +30,7 @@ abstract class BaseActivity : FragmentActivity() {
     protected val screensaverHandler  = Handler(Looper.getMainLooper())
     protected val screensaverRunnable = Runnable { showScreensaver() }
     protected var isScreensaverActive  = false
+    private var screensaverAllowed = false
 
     // Bounce animation handler kept as a field so it can be cancelled when the
     // screensaver is hidden or the activity is destroyed (BUG-15).
@@ -80,16 +81,20 @@ abstract class BaseActivity : FragmentActivity() {
 
     override fun onResume() {
         super.onResume()
+        screensaverAllowed = true
         resetScreensaverTimer()
     }
 
     override fun onPause() {
+        screensaverAllowed = false
         super.onPause()
+        hideScreensaver()
         screensaverHandler.removeCallbacks(screensaverRunnable)
     }
 
     protected fun resetScreensaverTimer() {
         screensaverHandler.removeCallbacks(screensaverRunnable)
+        if (!screensaverAllowed) return
         val mins = getSharedPreferences(PREFS_APP, MODE_PRIVATE).getInt(KEY_SCREENSAVER, 0)
         if (mins != 0) {
             screensaverHandler.postDelayed(screensaverRunnable, abs(mins) * 60_000L)

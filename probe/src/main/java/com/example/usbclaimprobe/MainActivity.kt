@@ -21,14 +21,18 @@ class MainActivity : Activity() {
     private val tag = "USBClaimProbe"
     private lateinit var usbManager: UsbManager
     private lateinit var status: TextView
+    private val worker = java.util.concurrent.Executors.newSingleThreadExecutor()
+    private var pendingDevice: UsbDevice? = null
 
     private val permissionReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            val device: UsbDevice? = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
             if (intent.action == "com.example.usbclaimprobe.USB_PERMISSION") {
-                if (intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)) {
-                    log("Permission granted for ${device?.productName} (vid:pid ${device?.vendorId}:${device?.productId})")
-                    device?.let { runProbe(it) }
+                val device = pendingDevice ?: return
+                if (intent.data?.lastPathSegment != device.deviceId.toString()) return
+                pendingDevice = null
+                if (usbManager.hasPermission(device)) {
+                    log("Permission granted for ${device.deviceName}")
+                    worker.execute { runProbe(device) }
                 } else {
                     log("!! USB permission DENIED")
                 }
@@ -44,16 +48,15 @@ class MainActivity : Activity() {
         status.setTextIsSelectable(true)
         setContentView(status)
 
-        registerReceiver(
-            permissionReceiver,
-            IntentFilter("com.example.usbclaimprobe.USB_PERMISSION")
+        androidx.core.content.ContextCompat.registerReceiver(
+            this, permissionReceiver,
+            IntentFilter("com.example.usbclaimprobe.USB_PERMISSION").apply { addDataScheme("usbclaimprobe") },
+            androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED
         )
 
         // Handle launch-by-USB-attach
-        handleIntent(intent)
-
-        // Also run an explicit scan on launch
-        val dac = findDac()
+        val dac = intent.takeIf { it.action == UsbManager.ACTION_USB_DEVICE_ATTACHED }
+            ?.getParcelableExtra<UsbDevice>(UsbManager.EXTRA_DEVICE) ?: findDac()
         if (dac != null) {
             log("DAC found on launch: ${dac.deviceName}")
             requestAndRun(dac)
@@ -72,6 +75,7 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         super.onDestroy()
         runCatching { unregisterReceiver(permissionReceiver) }
+        worker.shutdownNow()
     }
 
     private fun handleIntent(i: Intent) {
@@ -105,14 +109,16 @@ class MainActivity : Activity() {
     private fun requestAndRun(d: UsbDevice) {
         if (usbManager.hasPermission(d)) {
             log("Permission already granted — running probe on ${d.deviceName}")
-            runProbe(d)
+            worker.execute { runProbe(d) }
         } else {
             log("Requesting USB permission for ${d.deviceName} ...")
+            pendingDevice = d
             usbManager.requestPermission(
                 d,
                 PendingIntent.getBroadcast(
                     this, 0,
-                    Intent("com.example.usbclaimprobe.USB_PERMISSION"),
+                    Intent("com.example.usbclaimprobe.USB_PERMISSION").setPackage(packageName)
+                        .setData(android.net.Uri.parse("usbclaimprobe://permission/${d.deviceId}")),
                     PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
                 )
             )
@@ -138,6 +144,17 @@ class MainActivity : Activity() {
             return
         }
 
+        try {
+            inspectInterfaces(d, connection)
+        } catch (e: Exception) {
+            log("Probe interrupted: ${e.javaClass.simpleName}")
+        } finally {
+            connection.close()
+            log("connection closed")
+        }
+    }
+
+    private fun inspectInterfaces(d: UsbDevice, connection: UsbDeviceConnection) {
         for (i in 0 until d.interfaceCount) {
             val intf: UsbInterface = d.getInterface(i)
             val info = "if#$i  id=${intf.id}  class=${intf.interfaceClass} " +
@@ -211,8 +228,6 @@ class MainActivity : Activity() {
             log("!! controlTransfer FAILED: $n")
         }
 
-        connection.close()
-        log("connection closed")
         log("================ END PROBE ================")
     }
 

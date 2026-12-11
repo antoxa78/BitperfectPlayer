@@ -1,11 +1,11 @@
 package com.example.bitperfectplayer
 
-import androidx.core.net.toUri
 import jcifs.CIFSContext
 import jcifs.config.PropertyConfiguration
 import jcifs.context.BaseContext
 import jcifs.smb.NtlmPasswordAuthenticator
 import org.bouncycastle.jce.provider.BouncyCastleProvider
+import org.json.JSONArray
 import java.security.Security
 import java.util.Properties
 
@@ -63,20 +63,22 @@ object SmbContext {
      * jcifs-ng requires the context to hold the credentials; they are ignored if only in the URL string.
      */
     fun getContextForUri(uri: String): CIFSContext {
-        try {
-            // Use android.net.Uri as it's more lenient with spaces and special chars than java.net.URI
-            val parsedUri = uri.toUri()
-            val userInfo = parsedUri.userInfo
-            if (userInfo != null && userInfo.contains(":")) {
-                val parts = userInfo.split(":", limit = 2)
-                val user = android.net.Uri.decode(parts[0])
-                val pass = android.net.Uri.decode(parts[1])
-                return getWithCredentials(user = user, pass = pass)
+        val (user, pass) = SmbUris.credentialsFor(uri, ::savedCredentials) ?: return get()
+        return getWithCredentials(user = user, pass = pass)
+    }
+
+    private fun savedCredentials(server: String, share: String): Pair<String, String>? {
+        val prefs = BitperfectApp.smbShares
+        val shares = try { JSONArray(prefs.getString("shares", "[]")) } catch (_: org.json.JSONException) { return null }
+        for (i in 0 until shares.length()) {
+            val entry = shares.optJSONObject(i) ?: continue
+            if (server.equals(entry.optString("ip").trim(), ignoreCase = true) &&
+                share.equals(entry.optString("share").trim(), ignoreCase = true)) {
+                val user = entry.optString("user")
+                return if (user.isEmpty()) null else user to PrivateCredentials.sharePassword(entry)
             }
-        } catch (e: Exception) {
-            e.printStackTrace()
         }
-        return get()
+        return null
     }
 
     private fun buildContext(): CIFSContext {

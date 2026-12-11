@@ -58,6 +58,7 @@ class MainFragment : BrowseSupportFragment() {
     // can detect that a newer scan has superseded them and discard their results,
     // preventing stale items from leaking into a freshly-cleared adapter (BUG-3).
     @Volatile private var playlistScanGeneration = 0
+    private var scannedSources: Pair<String?, String?>? = null
     private lateinit var settingsAdapter: ArrayObjectAdapter
 
     private val usbStateReceiver = object : android.content.BroadcastReceiver() {
@@ -72,6 +73,7 @@ class MainFragment : BrowseSupportFragment() {
             if (!isAdded) return
             // Keep the card the user is on selected; refreshRows() with no target
             // clears the adapter and drops D-pad focus to the headers.
+            scannedSources = null
             view?.post { refreshWithCurrentFocus() }
         }
     }
@@ -83,6 +85,8 @@ class MainFragment : BrowseSupportFragment() {
     }
 
     override fun onDestroyView() {
+        playlistScanGeneration++
+        scannedSources = null
         // Remove the player listener to prevent callbacks firing on a detached
         // fragment (which would crash via requireContext()) and to avoid leaking
         // this fragment instance through the controller reference (BUG-1).
@@ -98,6 +102,7 @@ class MainFragment : BrowseSupportFragment() {
         view.background = ColorThemes.browseBackground(ColorThemes.current(requireContext()))
         setupUIElements()
         loadRows()
+        scanIfSourcesChanged()
         setupEventListeners()
         observePlaybackState()
         
@@ -220,6 +225,7 @@ class MainFragment : BrowseSupportFragment() {
         if (::rowsAdapter.isInitialized) {
             rowsAdapter.clear()
             loadRows()
+            scanIfSourcesChanged()
             
             if (targetRowId != -1L) {
                 // Find current index of the row with targetRowId
@@ -281,8 +287,7 @@ class MainFragment : BrowseSupportFragment() {
         rowsAdapter.add(ListRow(actionsHeader, actionsAdapter))
 
         // Section: Playlists
-        playlistAdapter = ArrayObjectAdapter(cardPresenter)
-        updatePlaylistRow()
+        if (!::playlistAdapter.isInitialized) playlistAdapter = ArrayObjectAdapter(cardPresenter)
         val playlistHeader = HeaderItem(6, "Playlists")
         rowsAdapter.add(ListRow(playlistHeader, playlistAdapter))
 
@@ -341,26 +346,22 @@ class MainFragment : BrowseSupportFragment() {
         val sharesJson = prefs.getString(KEY_SHARES, "[]")
         try {
             val jsonArray = JSONArray(sharesJson)
+            val seen = mutableSetOf<Pair<String, String>>()
             for (i in 0 until jsonArray.length()) {
                 val obj = jsonArray.getJSONObject(i)
                 val ip = obj.getString("ip")
                 val share = obj.getString("share")
                 val user = obj.optString("user", "")
-                val pass = obj.optString("pass", "")
                 
-                // Encode share name and credentials for a valid SMB URL
-                val encShare = Uri.encode(share)
-                val uri = if (user.isNotEmpty()) {
-                    val encUser = Uri.encode(user)
-                    val encPass = Uri.encode(pass)
-                    "smb://$encUser:$encPass@$ip/$encShare/"
-                } else {
-                    "smb://$ip/$encShare/"
-                }
+                // SmbContext resolves the first profile for a server/share at open.
+                // Keep a distinct identity when the user configured an alternate account.
+                val authority = if (seen.add(ip.lowercase() to share.lowercase())) ip
+                    else "${Uri.encode(user)}:${Uri.encode(PrivateCredentials.sharePassword(obj))}@$ip"
+                val uri = "smb://$authority/$share/"
                 adapter.add(createMediaItem("$share on $ip", "Network Share", uri))
             }
         } catch (e: Exception) {
-            e.printStackTrace()
+            android.util.Log.w("SMB", "Cannot read saved shares: ${e.javaClass.simpleName}")
         }
     }
 
@@ -373,13 +374,13 @@ class MainFragment : BrowseSupportFragment() {
                 put("ip", ip)
                 put("share", share)
                 put("user", user)
-                put("pass", pass)
+                put("encryptedPass", PrivateCredentials.encrypt(pass))
             }
             jsonArray.put(newObj)
             prefs.edit { putString(KEY_SHARES, jsonArray.toString()) }
             refreshWithCurrentFocus()
         } catch (e: Exception) {
-            e.printStackTrace()
+            android.util.Log.w("SMB", "Cannot save share: ${e.javaClass.simpleName}")
         }
     }
 
@@ -422,7 +423,7 @@ class MainFragment : BrowseSupportFragment() {
         buttonRow.addView(createBtn("Scan Shares") {
             val ip = editIp.text.toString().trim()
             val user = editUser.text.toString().trim()
-            val pass = editPass.text.toString().trim()
+            val pass = editPass.text.toString()
             if (ip.isNotEmpty()) {
                 scanSharesOnIp(ip, user, pass)
             } else {
@@ -433,7 +434,7 @@ class MainFragment : BrowseSupportFragment() {
             val ip = editIp.text.toString().trim()
             val share = editShare.text.toString().trim().removePrefix("/").removeSuffix("/")
             val user = editUser.text.toString().trim()
-            val pass = editPass.text.toString().trim()
+            val pass = editPass.text.toString()
             if (ip.isNotEmpty() && share.isNotEmpty()) {
                 saveSmbShare(ip, share, user, pass)
             } else {
@@ -501,7 +502,7 @@ class MainFragment : BrowseSupportFragment() {
                     }, onBack = { showAddSmbDialog() })
                 }
             } catch (e: Exception) {
-                e.printStackTrace()
+                android.util.Log.w("SMB", "Share discovery failed: ${e.javaClass.simpleName}")
                 activity.runOnUiThread {
                     if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
                     loadingToast.cancel()
@@ -578,128 +579,98 @@ class MainFragment : BrowseSupportFragment() {
         }
     }
 
-    private fun updatePlaylistRow() {
+    private fun scanIfSourcesChanged() {
+        if (!isAutoScanEnabled()) return
+        val ctx = context ?: return
+        val sources = ctx.getSharedPreferences(PREFS_SETTINGS, Context.MODE_PRIVATE).getString(KEY_MUSIC_FOLDERS, null) to
+            ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getString(KEY_SHARES, null)
+        if (sources != scannedSources) {
+            scannedSources = sources
+            updatePlaylistRow()
+        }
+    }
+
+    private fun updatePlaylistRow(manual: Boolean = false) {
         if (!::playlistAdapter.isInitialized) return
         playlistAdapter.clear()
         // Bump the generation so any in-flight background threads from a previous
         // call see the change and drop their results (BUG-3).
         val myGeneration = ++playlistScanGeneration
 
-        val context = context ?: return
+        val context = context?.applicationContext ?: return
 
         // Scan Local Folders for Playlists
         val settings = context.getSharedPreferences(PREFS_SETTINGS, Context.MODE_PRIVATE)
         val foldersJson = settings.getString(KEY_MUSIC_FOLDERS, "[]")
-        try {
-            val jsonArray = JSONArray(foldersJson)
-            for (i in 0 until jsonArray.length()) {
-                val obj = jsonArray.getJSONObject(i)
-                val uriStr = obj.getString("uri")
-                if (uriStr.startsWith("content://")) {
-                    findPlaylistsLocal(uriStr, myGeneration)
-                } else if (uriStr.startsWith("file://")) {
-                    val path = uriStr.toUri().path
-                    if (path != null) findPlaylistsFile(path, myGeneration)
-                }
-            }
-        } catch (e: Exception) {}
-    }
-
-    private fun findPlaylistsFile(path: String, generation: Int) {
-        Thread {
+        val shares = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getString(KEY_SHARES, "[]")
+        Thread({
+            val folders = ArrayDeque<String>()
+            val visited = mutableSetOf<String>()
+            val found = linkedMapOf<String, MediaItem>()
+            var failures = 0
             try {
-                val root = java.io.File(path)
-                fun scanRecursive(file: java.io.File) {
-                    if (playlistScanGeneration != generation) return   // BUG-3: stale scan
-                    if (file.isDirectory) {
-                        file.listFiles()?.forEach { scanRecursive(it) }
-                    } else if (file.name.lowercase().endsWith(".m3u") || file.name.lowercase().endsWith(".m3u8") || file.name.lowercase().endsWith(".pls") || file.name.lowercase().endsWith(".cue")) {
-                        activity?.runOnUiThread {
-                            if (playlistScanGeneration != generation) return@runOnUiThread
-                            if (!isAdded) return@runOnUiThread
-                            playlistAdapter.add(createMediaItem(file.name, "Local Playlist", Uri.fromFile(file).toString()))
-                        }
-                    }
+                val roots = JSONArray(foldersJson)
+                for (i in 0 until roots.length()) folders.add(roots.getJSONObject(i).getString("uri"))
+                val profiles = JSONArray(shares)
+                for (i in 0 until profiles.length()) {
+                    val profile = profiles.getJSONObject(i)
+                    folders.add("smb://${profile.getString("ip")}/${profile.getString("share")}/")
                 }
-                scanRecursive(root)
-            } catch (e: Exception) {
-                e.printStackTrace()
-            }
-        }.start()
-    }
-
-    private fun findPlaylistsLocal(uriString: String, generation: Int) {
-        val context = context ?: return
-        val rootUri = uriString.toUri()
-        Thread {
-            try {
-                fun scanRecursive(uri: Uri) {
-                    if (playlistScanGeneration != generation) return   // BUG-3: stale scan
-                    val treeId = android.provider.DocumentsContract.getTreeDocumentId(uri)
-                    val authority = uri.authority ?: return
-                    val treeUri = android.provider.DocumentsContract.buildTreeDocumentUri(authority, treeId)
-                    val docId = try { android.provider.DocumentsContract.getDocumentId(uri) } catch (e: Exception) { treeId }
-                    val childrenUri = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId)
-                    val projection = arrayOf(
-                        android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-                        android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-                        android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE
-                    )
-                    context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
-                        val nameCol = cursor.getColumnIndexOrThrow(android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME)
-                        val idCol = cursor.getColumnIndexOrThrow(android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID)
-                        val mimeCol = cursor.getColumnIndexOrThrow(android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE)
-                        while (cursor.moveToNext()) {
-                            val name = cursor.getString(nameCol)
-                            val mime = cursor.getString(mimeCol)
-                            val childId = cursor.getString(idCol)
-                            val childUri = android.provider.DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
-                            
-                            if (mime == android.provider.DocumentsContract.Document.MIME_TYPE_DIR) {
-                                scanRecursive(childUri)
-                            } else if (name.lowercase().endsWith(".m3u") || name.lowercase().endsWith(".m3u8") || name.lowercase().endsWith(".pls") || name.lowercase().endsWith(".cue")) {
-                                activity?.runOnUiThread {
-                                    if (playlistScanGeneration != generation) return@runOnUiThread
-                                    if (!isAdded) return@runOnUiThread
-                                    playlistAdapter.add(createMediaItem(name, "Local Playlist", childUri.toString()))
-                                }
+                while (folders.isNotEmpty() && myGeneration == playlistScanGeneration) {
+                    val folder = folders.removeLast()
+                    if (!visited.add(folder)) continue
+                    try {
+                        listScanChildren(context, folder) { name, path, directory ->
+                            if (directory) folders.add(path)
+                            else if (PlaylistParser.isPlaylistName(name)) {
+                                val kind = if (SmbUris.isSmb(path)) "SMB Playlist" else "Local Playlist"
+                                found[path] = createMediaItem(name, kind, path)
                             }
                         }
-                    }
+                    } catch (_: Exception) { failures++ }
                 }
-                scanRecursive(rootUri)
-            } catch (e: Exception) {
-                e.printStackTrace()
+            } catch (_: Exception) { failures++ }
+            activity?.runOnUiThread {
+                if (myGeneration != playlistScanGeneration || view == null) return@runOnUiThread
+                playlistAdapter.addAll(0, found.values)
+                if (manual) {
+                    val missing = if (failures > 0) "; $failures folders unavailable" else ""
+                    Toast.makeText(context, "Playlist scan finished: ${found.size} found$missing", Toast.LENGTH_SHORT).show()
+                }
             }
-        }.start()
+        }, "playlist-scan").start()
     }
 
-    private fun findPlaylistsSmb(uri: String, generation: Int) {
-        Thread {
-            try {
-                fun scanRecursive(smbUri: String) {
-                    if (playlistScanGeneration != generation) return   // BUG-3: stale scan
-                    val dir = SmbFile(smbUri, SmbContext.getContextForUri(smbUri))
-                    val files = try { dir.listFiles() } catch (e: Exception) { null } ?: emptyArray()
-                    for (f in files) {
-                        if (f.isDirectory) {
-                            scanRecursive(f.path)
-                        } else if (f.name.lowercase().endsWith(".m3u") || f.name.lowercase().endsWith(".m3u8") || f.name.lowercase().endsWith(".pls") || f.name.lowercase().endsWith(".cue")) {
-                            val name = f.name
-                            val path = f.path
-                            activity?.runOnUiThread {
-                                if (playlistScanGeneration != generation) return@runOnUiThread
-                                if (!isAdded) return@runOnUiThread
-                                playlistAdapter.add(createMediaItem(name, "SMB Playlist", path))
-                            }
-                        }
+    private fun listScanChildren(context: Context, folder: String, visit: (String, String, Boolean) -> Unit) {
+        when {
+            folder.startsWith("file://") -> {
+                val dir = java.io.File(folder.toUri().path ?: return)
+                val children = dir.listFiles() ?: throw java.io.IOException("Folder unavailable")
+                for (child in children) visit(child.name, Uri.fromFile(child.canonicalFile).toString(), child.isDirectory)
+            }
+            SmbUris.isSmb(folder) -> {
+                SmbFile(folder, SmbContext.getContextForUri(folder)).use { dir ->
+                    for (child in dir.listFiles()) child.use { visit(it.name, it.path, it.isDirectory) }
+                }
+            }
+            folder.startsWith("content://") -> {
+                val root = folder.toUri()
+                val id = if (root.pathSegments.size == 2) android.provider.DocumentsContract.getTreeDocumentId(root)
+                    else android.provider.DocumentsContract.getDocumentId(root)
+                val children = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(root, id)
+                val columns = arrayOf(android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                    android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                    android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE)
+                val cursor = context.contentResolver.query(children, columns, null, null, null)
+                    ?: throw java.io.IOException("Folder unavailable")
+                cursor.use {
+                    while (it.moveToNext()) {
+                        val child = android.provider.DocumentsContract.buildDocumentUriUsingTree(root, it.getString(1))
+                        visit(it.getString(0), child.toString(), it.getString(2) == android.provider.DocumentsContract.Document.MIME_TYPE_DIR)
                     }
                 }
-                scanRecursive(uri)
-            } catch (e: Exception) {
-                e.printStackTrace()
             }
-        }.start()
+        }
     }
 
     private fun observePlaybackState() {
@@ -722,7 +693,6 @@ class MainFragment : BrowseSupportFragment() {
                     playerListener = listener
                     controller.addListener(listener)
                     updateControlsRow()
-                    updatePlaylistRow()
 
                     // Auto-resume if enabled and playback is not already active.
                     // Two cases:
@@ -961,7 +931,7 @@ class MainFragment : BrowseSupportFragment() {
                     })
                 }
             } catch (e: Exception) {
-                e.printStackTrace()
+                android.util.Log.w("SMB", "Directory listing failed: ${e.javaClass.simpleName}")
                 activity?.runOnUiThread {
                     val activity = activity ?: return@runOnUiThread
                     loadingToast.cancel()
@@ -1041,13 +1011,13 @@ class MainFragment : BrowseSupportFragment() {
 
                     showBrowserDialog("Browse Folder", BrowseAdapter(context, sortedItems), { which ->
                         val item = sortedItems[which]
-                        if (item.isDirectory) browseLocalDirectory(item.path, history + uriString) else handleLocalSelection(item.path, item.name)
+                        if (item.isDirectory) browseLocalDirectory(item.path, history + uriString) else handleLocalSelection(item.path, item.name, false)
                     }, { // Add All
                         addLocalToPlaylist(uriString, "Current Folder", replace = false)
                     }, { // Replace
                         addLocalToPlaylist(uriString, "Current Folder", replace = true)
                     }, { // Long click
-                        which -> handleLocalSelection(sortedItems[which].path, sortedItems[which].name)
+                        which -> sortedItems[which].let { handleLocalSelection(it.path, it.name, it.isDirectory) }
                     }, { // onBack: up one folder; at the folder the user picked, just close
                         if (history.isNotEmpty()) browseLocalDirectory(history.last(), history.dropLast(1))
                     })
@@ -1140,7 +1110,7 @@ class MainFragment : BrowseSupportFragment() {
         dialog.show()
     }
 
-    private fun handleLocalSelection(uriString: String, name: String) {
+    private fun handleLocalSelection(uriString: String, name: String, directory: Boolean? = null) {
         val context = activity ?: return
         val items = listOf(
             DialogOptionItem("Add to current playlist", R.drawable.ic_queue_music),
@@ -1155,14 +1125,14 @@ class MainFragment : BrowseSupportFragment() {
                     val file = java.io.File(uriString.toUri().path ?: "")
                     addFilesToPlaylist(file, which == 1)
                 } else {
-                    addLocalToPlaylist(uriString, name, which == 1)
+                    addLocalToPlaylist(uriString, name, which == 1, directory)
                 }
             }
             .setNegativeButton("Cancel", null)
             .show()
     }
 
-    private fun addLocalToPlaylist(uriString: String, name: String, replace: Boolean) {
+    private fun addLocalToPlaylist(uriString: String, name: String, replace: Boolean, directory: Boolean? = null) {
         val context = activity ?: return
         val mainActivity = activity as? MainActivity
         val controller = mainActivity?.getController() ?: return
@@ -1253,8 +1223,8 @@ class MainFragment : BrowseSupportFragment() {
             }
 
             // Check if it's a directory first
-            val isInitialDir = try {
-                android.provider.DocumentsContract.isTreeUri(rootUri) ||
+            val isInitialDir = directory ?: try {
+                (android.provider.DocumentsContract.isTreeUri(rootUri) && rootUri.pathSegments.size == 2) ||
                 context.contentResolver.getType(rootUri) == android.provider.DocumentsContract.Document.MIME_TYPE_DIR
             } catch (e: Exception) { false }
             
@@ -1355,7 +1325,7 @@ class MainFragment : BrowseSupportFragment() {
                         .show()
                 }
             } catch (e: Exception) {
-                e.printStackTrace()
+                android.util.Log.w("SMB", "File selection failed: ${e.javaClass.simpleName}")
                 activity?.runOnUiThread {
                     loadingToast.cancel()
                     Toast.makeText(context, "Error accessing file: ${e.message}", Toast.LENGTH_SHORT).show()
@@ -1393,12 +1363,11 @@ class MainFragment : BrowseSupportFragment() {
                                     sacdAccess, SacdSupport.AREA_STEREO, null, f.path
                                 )
                                 sacdAccess.close()
-                                sacdResult.onSuccess { android.util.Log.i("SacdAdd", "smb iso ${f.path} -> ${it.size} items") }
-                                sacdResult.onFailure { android.util.Log.w("SacdAdd", "smb iso ${f.path} failed", it) }
+                                sacdResult.onSuccess { android.util.Log.i("SacdAdd", "smb iso ${f.name} -> ${it.size} items") }
+                                sacdResult.onFailure { android.util.Log.w("SacdAdd", "smb iso ${f.name} failed: ${it.javaClass.simpleName}") }
                                 sacdResult.getOrNull()?.let { itemsToAdd.addAll(it) }
                             } catch (e: Exception) {
-                                android.util.Log.w("SacdAdd", "smb iso ${f.path} threw", e)
-                                e.printStackTrace()
+                                android.util.Log.w("SacdAdd", "smb iso ${f.name} threw ${e.javaClass.simpleName}")
                             }
                         } else if (lower.endsWith(".m3u") || lower.endsWith(".m3u8")) {
                             f.getInputStream().use { 
@@ -1458,11 +1427,11 @@ class MainFragment : BrowseSupportFragment() {
                             }
                         }
                     } else {
-                        Toast.makeText(context, "No playable music files found.", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(context, "No playable music files found.", Toast.LENGTH_SHORT).show()
                     }
                 }
             } catch (e: Exception) {
-                e.printStackTrace()
+                android.util.Log.w("SMB", "Cannot add to playlist: ${e.javaClass.simpleName}")
                 activity?.runOnUiThread {
                     if (activity?.isFinishing == true) return@runOnUiThread
                     loadingToast.cancel()
@@ -1501,8 +1470,7 @@ class MainFragment : BrowseSupportFragment() {
 
     private data class ExternalDrive(val name: String, val path: String)
 
-    private fun detectExternalDrives(): List<ExternalDrive> {
-        val context = context ?: return emptyList()
+    private fun detectExternalDrives(context: Context): List<ExternalDrive> {
         val drives = linkedMapOf<String, ExternalDrive>()
         val primaryRoot = android.os.Environment.getExternalStorageDirectory().absolutePath.trimEnd('/')
 
@@ -1606,11 +1574,23 @@ class MainFragment : BrowseSupportFragment() {
             return
         }
 
-        val drives = detectExternalDrives()
-        if (drives.isEmpty()) {
-            val storageContents = try {
+        val owner = view ?: return
+        val generation = ++driveRequest
+        Thread {
+            val drives = detectExternalDrives(context.applicationContext)
+            val storageContents = if (drives.isNotEmpty()) "" else try {
                 java.io.File("/storage").listFiles()?.joinToString(", ") { it.name } ?: "<unreadable>"
             } catch (e: Exception) { "<error: ${e.message}>" }
+            context.runOnUiThread {
+                if (view === owner && isResumed && generation == driveRequest)
+                    showDriveList(context, drives, storageContents)
+            }
+        }.start()
+    }
+
+    private var driveRequest = 0L
+    private fun showDriveList(context: Context, drives: List<ExternalDrive>, storageContents: String) {
+        if (drives.isEmpty()) {
             AlertDialog.Builder(context, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                 .setTitle("No External Drives")
                 .setMessage("No USB or SSD drives were detected. Connect a drive and try again.\n\nVisible in /storage: $storageContents")
@@ -2322,8 +2302,7 @@ class MainFragment : BrowseSupportFragment() {
         val running = PlaybackService.instance?.isMpdRunning() == true
         val clients = PlaybackService.instance?.getClientCount() ?: 0
         val pwdSet = try {
-            requireContext().getSharedPreferences(PREFS_SETTINGS, Context.MODE_PRIVATE)
-                .getString("mpd_password", "")?.isNotBlank() == true
+            PrivateCredentials.hasMpdPassword(requireContext().getSharedPreferences(PREFS_SETTINGS, Context.MODE_PRIVATE))
         } catch (_: Exception) { false }
         val mdns = try { MpdServer.isMdnsEnabled(requireContext()) } catch (_: Exception) { true }
         val lock = if (pwdSet) " 🔒" else ""
@@ -2331,6 +2310,7 @@ class MainFragment : BrowseSupportFragment() {
             !enabled -> "Disabled"
             running -> "Enabled :$port$lock — ${getLocalIp()}:$port" +
                 (if (mdns) " · mDNS" else "") + if (clients > 0) " ($clients)" else ""
+            PlaybackService.instance?.mpdBindFailed() == true -> "Offline — could not bind port $port"
             else -> "Enabled :$port$lock — starting…"
         }
     }
@@ -2367,11 +2347,9 @@ class MainFragment : BrowseSupportFragment() {
         val prefs = context.getSharedPreferences(PREFS_SETTINGS, Context.MODE_PRIVATE)
         var enabled = prefs.getBoolean("mpd_enabled", true)
         val port = prefs.getInt("mpd_port", 6600)
-        var currentPassword = prefs.getString("mpd_password", "") ?: ""
+        var currentPassword = PrivateCredentials.mpdPassword(prefs)
         var mdnsEnabled = prefs.getBoolean(MpdServer.KEY_MDNS, true)
         val ip = getLocalIp()
-        val running = PlaybackService.instance?.isMpdRunning() == true
-
         val dialogView = android.widget.LinearLayout(context).apply {
             orientation = android.widget.LinearLayout.VERTICAL
             setPadding(48, 32, 48, 16)
@@ -2379,7 +2357,12 @@ class MainFragment : BrowseSupportFragment() {
 
         fun buildInfoText(pwd: String, isEnabled: Boolean, curPort: Int = port): String = buildString {
             val clients = PlaybackService.instance?.getClientCount() ?: 0
-            val runText = if (!isEnabled) "Disabled" else if (running) "Running ($clients client${if (clients != 1) "s" else ""})" else "Starting…"
+            val runText = when {
+                !isEnabled -> "Disabled"
+                PlaybackService.instance?.isMpdRunning() == true -> "Running ($clients client${if (clients != 1) "s" else ""})"
+                PlaybackService.instance?.mpdBindFailed() == true -> "Offline — port unavailable"
+                else -> "Starting…"
+            }
             append("MPD server for Bitperfect Remote / MALP / YMuse / any MPD client\n\n")
             append("Status: $runText\n")
             append("Address: $ip:$curPort\n")
@@ -2665,7 +2648,7 @@ class MainFragment : BrowseSupportFragment() {
                     return@setOnClickListener
                 }
                 val oldEnabled = prefs.getBoolean("mpd_enabled", true)
-                val oldPwd = prefs.getString("mpd_password", "") ?: ""
+                val oldPwd = PrivateCredentials.mpdPassword(prefs)
                 val oldPort = prefs.getInt("mpd_port", 6600)
                 val oldAutostart = prefs.getBoolean("mpd_autostart", false)
                 val oldMdns = prefs.getBoolean(MpdServer.KEY_MDNS, true)
@@ -2673,7 +2656,8 @@ class MainFragment : BrowseSupportFragment() {
                     oldAutostart != autostartEnabled || oldMdns != mdnsEnabled
                 prefs.edit {
                     putBoolean("mpd_enabled", enabled)
-                    putString("mpd_password", newPwd)
+                    putString("mpd_password_encrypted", PrivateCredentials.encrypt(newPwd))
+                    remove("mpd_password")
                     putInt("mpd_port", newPort)
                     putBoolean("mpd_autostart", autostartEnabled)
                     putBoolean(MpdServer.KEY_MDNS, mdnsEnabled)
@@ -2699,12 +2683,13 @@ class MainFragment : BrowseSupportFragment() {
                 }
                 prefs.edit {
                     putBoolean("mpd_enabled", true)
-                    putString("mpd_password", newPwd)
+                    putString("mpd_password_encrypted", PrivateCredentials.encrypt(newPwd))
+                    remove("mpd_password")
                     putInt("mpd_port", newPort)
                     putBoolean("mpd_autostart", autostartEnabled)
                     putBoolean(MpdServer.KEY_MDNS, mdnsEnabled)
                 }
-                PlaybackService.instance?.updateMpdServer()
+                PlaybackService.instance?.updateMpdServer(forceRestart = true)
                 Toast.makeText(context, "Restarting MPD :$newPort …", Toast.LENGTH_SHORT).show()
                 updateLanControlCard()
                 dialog.dismiss()
@@ -2936,7 +2921,7 @@ class MainFragment : BrowseSupportFragment() {
             val recentArray = JSONArray(recentJson)
             for (i in 0 until recentArray.length()) {
                 val obj = recentArray.getJSONObject(i)
-                adapter.add(createMediaItem(obj.getString("title"), obj.getString("artist"), obj.getString("uri")))
+                adapter.add(createMediaItem(obj.getString("title"), obj.getString("artist"), PrivateCredentials.path(obj, "uri")))
             }
         } catch (e: Exception) {}
     }
@@ -3108,7 +3093,7 @@ class MainFragment : BrowseSupportFragment() {
             intent.addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
                     or android.content.Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
                     or android.content.Intent.FLAG_GRANT_PREFIX_URI_PERMISSION)
-            startActivityForResult(intent, 1001)
+            folderPicker.launch(intent)
         } catch (e: Exception) {
             // Fallback for devices without DocumentUI/SAF picker
             AlertDialog.Builder(requireContext(), android.R.style.Theme_DeviceDefault_Dialog_Alert)
@@ -3119,13 +3104,15 @@ class MainFragment : BrowseSupportFragment() {
         }
     }
 
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: android.content.Intent?) {
-        super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == 1001 && resultCode == android.app.Activity.RESULT_OK) {
-            data?.data?.let { uri ->
-                requireContext().contentResolver.takePersistableUriPermission(
-                    uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
-                )
+    private val folderPicker = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult()) { result ->
+        if (result.resultCode == android.app.Activity.RESULT_OK) {
+            result.data?.data?.let { uri ->
+                try {
+                    requireContext().contentResolver.takePersistableUriPermission(uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                } catch (_: SecurityException) {
+                    Toast.makeText(requireContext(), "Folder access was not granted", Toast.LENGTH_LONG).show()
+                    return@let
+                }
                 saveMusicFolder(uri.toString(), true)
             }
         }
@@ -3287,13 +3274,13 @@ class MainFragment : BrowseSupportFragment() {
 
         buttonRow.addView(createBtn("Scan Shares") {
             val user = editUser.text.toString().trim()
-            val pass = editPass.text.toString().trim()
+            val pass = editPass.text.toString()
             scanSharesOnIp(ip, user, pass)
         })
         buttonRow.addView(createBtn("Add") {
             val share = editShare.text.toString().trim().removePrefix("/").removeSuffix("/")
             val user = editUser.text.toString().trim()
-            val pass = editPass.text.toString().trim()
+            val pass = editPass.text.toString()
             if (share.isNotEmpty()) {
                 saveSmbShare(ip, share, user, pass)
             } else {
@@ -3383,6 +3370,7 @@ class MainFragment : BrowseSupportFragment() {
                 }
             }
             prefs.edit { putString(KEY_MUSIC_FOLDERS, newArray.toString()) }
+            FolderGrants.removed(requireContext(), uriToRemove, (activity as? MainActivity)?.getController())
         }
         refreshWithCurrentFocus()
         Toast.makeText(requireContext(), "Folder removed", Toast.LENGTH_SHORT).show()
@@ -3390,51 +3378,12 @@ class MainFragment : BrowseSupportFragment() {
 
     private fun resumeLastPlayed() {
         val settings = requireContext().getSharedPreferences(PREFS_SETTINGS, Context.MODE_PRIVATE)
-        val queueJson = settings.getString("last_played_queue", null) ?: return
-        val pos = settings.getLong("last_played_pos", 0)
-        val index = settings.getInt("last_played_index", 0)
-        
         try {
-            val queueArray = JSONArray(queueJson)
-            val items = mutableListOf<MediaItem>()
-            for (i in 0 until queueArray.length()) {
-                val entry = queueArray.optJSONObject(i)
-                if (entry != null) {
-                    val mId = entry.optString("mediaId", "")
-                    val uri = entry.optString("uri", mId)
-                    val title = entry.optString("title", "")
-                    val artist = entry.optString("artist", "")
-                    val start = entry.optLong("start", 0)
-                    val end = entry.optLong("end", androidx.media3.common.C.TIME_UNSET)
-                    
-                    if (uri.isNotEmpty()) {
-                        items.add(createMediaItem(title, artist, uri, mId, start, end))
-                    }
-                } else {
-                    val uri = queueArray.getString(i)
-                    val segment = if (uri.startsWith("smb://")) {
-                        Uri.decode(uri.substringAfterLast("/").takeIf { it.isNotEmpty() } ?: uri)
-                    } else {
-                        uri.toUri().lastPathSegment ?: uri
-                    }
-                    val title = segment.substringBeforeLast(".")
-                    items.add(createMediaItem(title, "", uri))
-                }
-            }
-            
-            if (items.isEmpty()) return
-            val safeIndex = index.coerceIn(0, items.lastIndex)
-
-            // Live radio streams never have a meaningful position: a stale
-            // (unbounded, hours-long) persisted position would make ExoPlayer
-            // seek past the stream end and instantly end playback instead of
-            // resuming the station (BUG-19). Streams always restart at 0.
-            val streamItem = items[safeIndex].mediaId
-            val restorePos = if (streamItem.startsWith("http://") || streamItem.startsWith("https://")) 0L else pos
+            val (items, safeIndex, pos) = ResumeQueue.load(settings) ?: return
 
             val activity = activity as? MainActivity
             activity?.getController()?.let { controller ->
-                controller.setMediaItems(items, safeIndex, restorePos)
+                controller.setMediaItems(items, safeIndex, pos)
                 controller.prepare()
                 // Set this explicitly because restoring a playlist does not always
                 // inherit the service's previous playWhenReady state.
@@ -3452,6 +3401,7 @@ class MainFragment : BrowseSupportFragment() {
     private fun clearRecentFiles() {
         val prefs = requireContext().getSharedPreferences(PREFS_SETTINGS, Context.MODE_PRIVATE)
         prefs.edit { putString("recent_list", "[]") }
+        FolderGrants.reconcile(requireContext(), (activity as? MainActivity)?.getController())
         refreshWithCurrentFocus()
         Toast.makeText(requireContext(), "Recent files cleared", Toast.LENGTH_SHORT).show()
     }
@@ -3486,7 +3436,7 @@ class MainFragment : BrowseSupportFragment() {
         val prefs = requireContext().getSharedPreferences(PREFS_SETTINGS, Context.MODE_PRIVATE)
         val autoScan = prefs.getBoolean(KEY_AUTO_SCAN, true)
         val items = listOf(
-            DialogOptionItem("Perform Library Scan Now", R.drawable.ic_scan_library),
+            DialogOptionItem("Find Playlists Now", R.drawable.ic_scan_library),
             DialogOptionItem(
                 if (autoScan) "Automatic Library Scan: Enabled" else "Automatic Library Scan: Disabled",
                 R.drawable.ic_auto_scan
@@ -3512,7 +3462,7 @@ class MainFragment : BrowseSupportFragment() {
         AlertDialog.Builder(requireContext(), android.R.style.Theme_DeviceDefault_Dialog_Alert)
             .setTitle("Perform Scan")
             .setIcon(R.drawable.ic_scan_library)
-            .setMessage("Scan all configured folders for new or deleted files?")
+            .setMessage("Find playlists in all configured local folders and SMB shares?")
             .setPositiveButton("Yes") { _, _ -> performLibraryScan() }
             .setNegativeButton("No", null)
             .show()
@@ -3524,6 +3474,8 @@ class MainFragment : BrowseSupportFragment() {
         // flips the value the card actually displays when the pref was never written.
         val current = prefs.getBoolean(KEY_AUTO_SCAN, true)
         prefs.edit { putBoolean(KEY_AUTO_SCAN, !current) }
+        playlistScanGeneration++
+        scannedSources = null
         refreshWithCurrentFocus()
     }
 
@@ -3565,11 +3517,8 @@ class MainFragment : BrowseSupportFragment() {
     }
 
     private fun performLibraryScan() {
-        Toast.makeText(requireContext(), "Scanning library...", Toast.LENGTH_SHORT).show()
-        updatePlaylistRow()
-        refreshWithCurrentFocus()
-        // Here we could add more logic to deep scan folders if needed
-        Toast.makeText(requireContext(), "Library scan complete", Toast.LENGTH_SHORT).show()
+        Toast.makeText(requireContext(), "Finding playlists…", Toast.LENGTH_SHORT).show()
+        updatePlaylistRow(manual = true)
     }
 
     // ---------------------------------------------------------------------------
@@ -3643,7 +3592,8 @@ class MainFragment : BrowseSupportFragment() {
             append("Log file: $file\n")
             if (enabled) {
                 append("Sharing: ${if (DebugLogServer.isRunning()) "on" else "starting…"} — $url\n")
-                append("Also available: ${url}/log  ${url}/clear  ${url}/status\n")
+                append("Username: debug   Password: ${DebugLogServer.accessCode}\n")
+                append("Also available: ${url}/log  ${url}/status\n")
             } else {
                 append("Sharing: off\n")
             }

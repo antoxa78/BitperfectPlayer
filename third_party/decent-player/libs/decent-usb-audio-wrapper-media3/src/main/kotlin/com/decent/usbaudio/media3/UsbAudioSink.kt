@@ -195,13 +195,7 @@ class UsbAudioSink(
     private var usbStartMediaTimeUs: Long = 0L
     private var usbStartMediaTimeNeedsInit: Boolean = true
     private var handledEndOfStream: Boolean = false
-
-    /** End-of-stream play-out of the ExoPlayer-pipeline queue (see isEnded):
-     *  the last queue size seen and when it last changed, so a queue that stops
-     *  draining cannot hold the player out of STATE_ENDED forever. */
-    private var endDrainLastQueueSize: Int = -1
-    private var endDrainLastChangeMs: Long = 0L
-    private var endDrainStallLogged: Boolean = false
+    private var usbInputFormat: Format? = null
 
     /** ExoPlayer's window offset, captured once per track. Never reset by flush.
      *  Used to convert between ExoPlayer timeline and FLAC absolute position. */
@@ -268,6 +262,7 @@ class UsbAudioSink(
 
 
     override fun configure(inputFormat: Format, specifiedBufferSize: Int, outputChannels: IntArray?) {
+        usbInputFormat = inputFormat
         reclaimAfterIdleRelease = false   // configure() (re)opens the USB stream itself
         val enc = inputFormat.pcmEncoding
         if (enc != Format.NO_VALUE) currentEncoding = enc
@@ -370,6 +365,7 @@ class UsbAudioSink(
         presentationTimeUs: Long,
         encodedAccessUnitCount: Int
     ): Boolean {
+        checkUsbWriteError()
         if (config.bitPerfectEnabled && reclaimAfterIdleRelease && usbAudioStream == null) {
             // Keep the DAC released while paused, and wait for an in-flight
             // hand-back (USB reset) to finish before claiming it again.
@@ -485,6 +481,7 @@ class UsbAudioSink(
                 // Engine finished playing — clean up for next track.
                 // Lazy creation at the top of handleBuffer will create a new engine
                 // with the correct currentTrackPath on the next call.
+                checkUsbWriteError()
                 Log.i(TAG, "Native engine finished — cleaning up for next track")
                 engine.destroy()
                 nativeEngine = null
@@ -517,7 +514,7 @@ class UsbAudioSink(
                     if (handleBufferCallCount <= 3) {
                         Log.i(TAG, "handleBuffer #$handleBufferCallCount: FLOAT samples=$totalSamples")
                     }
-                    thread.enqueue(floatBuf)
+                    if (!thread.enqueue(floatBuf)) return false
                 }
             } else {
                 val remaining = snapshot.remaining()
@@ -528,7 +525,7 @@ class UsbAudioSink(
                         val bps = PcmUtils.bytesPerSample(currentEncoding)
                         Log.i(TAG, "handleBuffer #$handleBufferCallCount: RAW ${bps*8}bit bytes=$remaining")
                     }
-                    thread.enqueueRaw(rawBytes, currentEncoding)
+                    if (!thread.enqueueRaw(rawBytes, currentEncoding)) return false
                 }
             }
 
@@ -537,8 +534,16 @@ class UsbAudioSink(
             return true
         }
 
+        checkUsbWriteError()
         unmuteDelegateIfNeeded()
         return super.handleBuffer(buffer, presentationTimeUs, encodedAccessUnitCount)
+    }
+
+    private fun checkUsbWriteError() {
+        val format = usbInputFormat ?: return
+        if (usbAudioStream?.hasWriteError == true) {
+            throw AudioSink.WriteException(android.media.AudioTrack.ERROR, format, false)
+        }
     }
 
     // ── Position tracking via USB framesWritten ────────────────────────
@@ -552,6 +557,12 @@ class UsbAudioSink(
             val streamAlive = usbAudioStream?.isAlive == true
             val engine = nativeEngine
             val engineCreated = engine?.isCreated == true
+            if (!streamAlive && usbAudioStream?.hasWriteError == true) {
+                // Let the renderer resume loading and report the write error;
+                // never interpret the native worker's failure as end of track.
+                isNativeEngineActive = false
+                return AudioSink.CURRENT_POSITION_NOT_SET
+            }
 
             if (++posLogCount % 500 == 1L) {
                 Log.i(TAG, "getPositionUs: streamAlive=$streamAlive engine=$engineCreated " +
@@ -615,36 +626,12 @@ class UsbAudioSink(
             // Engine exists but stopped → it finished (EOF). Signal ended directly.
             // Cannot delegate to super because LoadControl blocked ExoPlayer's loading,
             // so the delegate never reached end-of-stream on its own.
-            if (engine != null && !engine.isRunning) return true
+            if (engine != null) return usbAudioStream?.hasWriteError != true
 
-            // ExoPlayer pipeline (SMB, WAV, WavPack, DSD, streams): the delegate
-            // never created an AudioTrack, so its isEnded() is true the moment the
-            // last buffer is handed over — while up to QUEUE_BACKPRESSURE_THRESHOLD
-            // decoded buffers (~1.5 s at 44.1 kHz) still wait in the streaming
-            // queue. The player then went to STATE_ENDED, stopped the renderer
-            // (pause() → pauseStreaming() froze the queue) and the idle hand-back
-            // discarded it: the end of the last track was cut off. Report "not
-            // ended" until the queue has played out. Audio already in the URB ring
-            // (~80 ms) still plays, and the hand-back drains it.
-            val thread = usbStreamingThread
-            if (engine == null && thread != null && handledEndOfStream &&
-                usbAudioStream?.isAlive == true && thread.hasPendingData()
-            ) {
-                val now = SystemClock.elapsedRealtime()
-                val size = thread.queueSize()
-                // Only time a queue that is supposed to be moving: paused, or still
-                // shrinking, restarts the stall clock.
-                if (size != endDrainLastQueueSize || !isPlaying) {
-                    endDrainLastQueueSize = size
-                    endDrainLastChangeMs = now
-                }
-                if (now - endDrainLastChangeMs < END_DRAIN_STALL_TIMEOUT_MS) return false
-                if (!endDrainStallLogged) {
-                    endDrainStallLogged = true
-                    Log.w(TAG, "End of stream: USB queue stuck at $size buffers for " +
-                        "${END_DRAIN_STALL_TIMEOUT_MS} ms — reporting ended anyway")
-                }
-            }
+            // The delegate has no AudioTrack on this path. Include the writer's
+            // final transfer and its completions before allowing STATE_ENDED.
+            if (handledEndOfStream && usbStreamingThread?.hasPendingData() == true) return false
+            if (usbAudioStream?.hasWriteError == true) return false
         }
         return super.isEnded()
     }
@@ -659,9 +646,9 @@ class UsbAudioSink(
     }
 
     override fun playToEndOfStream() {
+        checkUsbWriteError()
         handledEndOfStream = true
-        endDrainLastQueueSize = -1
-        endDrainStallLogged = false
+        usbStreamingThread?.finish()
         // Always propagate to delegate — ExoPlayer needs this signal to
         // detect end-of-stream and transition to the next track.
         super.playToEndOfStream()
@@ -718,8 +705,6 @@ class UsbAudioSink(
         }
         usbStartMediaTimeNeedsInit = true
         handledEndOfStream = false
-        endDrainLastQueueSize = -1
-        endDrainStallLogged = false
         // Temporarily unblock LoadControl so ExoPlayer loads at least one chunk
         // after seek. handleBuffer will re-block once it captures presentationTimeUs.
         // Without this, the LoadControl blocks ALL post-seek loading and the engine
@@ -897,8 +882,12 @@ class UsbAudioSink(
         Log.i(TAG, "Step 4: setAlt(0) again — defensive reset")
 
         // Step 5: setAlt(N) — ALLOC new ISO rings
-        val altResult = usbAudioDevice.setAltSetting(altSetting)
-        Log.i(TAG, "Step 5: setAlt($altSetting): $altResult — new ISO ring allocated")
+        if (!usbAudioDevice.setAltSetting(altSetting)) {
+            Log.w(TAG, "Step 5: setAlt($altSetting) failed — abandoning USB stream")
+            stream.release()
+            usbAudioDevice.closeDevice()
+            return
+        }
 
         // Step 6: wait ~47ms — DAC PLL lock time
         Thread.sleep(50)
@@ -1368,6 +1357,10 @@ class UsbAudioSink(
 
     /** Main thread. Advance after the engine ended (non-gapless path). */
     private fun advanceAfterEngineEnd(p: Player) {
+        if (usbAudioStream?.hasWriteError == true) {
+            isNativeEngineActive = false
+            return
+        }
         when {
             p.repeatMode == Player.REPEAT_MODE_ONE -> {
                 // Re-seeking the same item fires no onMediaItemTransition, so the
@@ -1455,10 +1448,6 @@ class UsbAudioSink(
         /** Upper bound for the player to reach the next item after a gapless
          *  switch before position reporting falls back to normal. */
         private const val GAPLESS_ADVANCE_TIMEOUT_MS = 5_000L
-
-        /** isEnded(): give up waiting for the end-of-stream queue play-out if
-         *  the queue has not shrunk for this long while playing. */
-        private const val END_DRAIN_STALL_TIMEOUT_MS = 2_000L
 
         /**
          * How long to keep retrying to re-claim the DAC after an idle release

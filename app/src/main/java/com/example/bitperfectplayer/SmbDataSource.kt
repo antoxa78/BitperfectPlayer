@@ -5,10 +5,13 @@ import android.os.SystemClock
 import android.util.Log
 import androidx.annotation.OptIn
 import androidx.media3.common.C
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.BaseDataSource
+import androidx.media3.datasource.DataSourceException
 import androidx.media3.datasource.DataSpec
-import jcifs.smb.SmbFile
+import jcifs.SmbConstants
+import jcifs.SmbRandomAccess
 import jcifs.smb.SmbRandomAccessFile
 import java.io.IOException
 import java.util.concurrent.Executors
@@ -32,7 +35,12 @@ import java.util.concurrent.TimeUnit
  * so CUE track starts (and any seek in a FLAC without a seek table) no longer crawl.
  */
 @OptIn(UnstableApi::class)
-class SmbDataSource : BaseDataSource(/* isNetwork = */ true) {
+class SmbDataSource internal constructor(
+    private val openFile: (String) -> SmbRandomAccess,
+) : BaseDataSource(/* isNetwork = */ true) {
+    constructor() : this({ key ->
+        SmbRandomAccessFile(key, "r", SmbConstants.DEFAULT_SHARING, SmbContext.getContextForUri(key))
+    })
 
     private val lock = Any()
     private var handle: SmbHandleCache.Handle? = null
@@ -46,74 +54,72 @@ class SmbDataSource : BaseDataSource(/* isNetwork = */ true) {
     private var readAheadLen = 0
 
     override fun open(dataSpec: DataSpec): Long = synchronized(lock) {
+        check(!opened) { "SMB source already open" }
         transferInitializing(dataSpec)
-        uri = dataSpec.uri
         val key = dataSpec.uri.toString()
         val startedAt = SystemClock.elapsedRealtime()
 
         val h = try {
-            SmbHandleCache.take(key) ?: run {
-                val file = SmbFile(key, SmbContext.getContextForUri(key))
-                val raf = SmbRandomAccessFile(file, "r")
-                SmbHandleCache.Handle(key, raf, raf.length(), reused = false)
-            }
+            acquireHandle(key, dataSpec.position)
+        } catch (e: IOException) {
+            throw e
         } catch (e: Exception) {
             throw IOException(e)
         }
         handle = h
-        try {
-            h.raf.seek(dataSpec.position)
-        } catch (e: Exception) {
-            // A cached handle the server has since dropped: start over with a fresh one.
-            if (!h.reused) throw IOException(e)
-            SmbHandleCache.closeQuietly(h)
-            handle = null
-            val fresh = try {
-                val file = SmbFile(key, SmbContext.getContextForUri(key))
-                val raf = SmbRandomAccessFile(file, "r")
-                SmbHandleCache.Handle(key, raf, raf.length(), reused = false)
-                    .also { it.raf.seek(dataSpec.position) }
-            } catch (e2: Exception) {
-                throw IOException(e2)
-            }
-            handle = fresh
-        }
+        uri = dataSpec.uri
         readAheadPos = 0
         readAheadLen = 0
 
-        val fileLength = handle?.length ?: 0L
-        bytesRemaining = when {
-            dataSpec.length != C.LENGTH_UNSET.toLong() -> dataSpec.length
-            // Clamp: a position past EOF must not produce a negative remaining count
-            // (and -1 would read as "unbounded").
-            fileLength > 0                             -> (fileLength - dataSpec.position).coerceAtLeast(0L)
-            else                                       -> C.LENGTH_UNSET.toLong()
-        }
-        Log.d(TAG, "open ${if (handle?.reused == true) "reused" else "new"} handle " +
+        val available = h.length - dataSpec.position
+        val requested = if (dataSpec.length == C.LENGTH_UNSET.toLong()) available else dataSpec.length
+        bytesRemaining = minOf(available, requested)
+        Log.d(TAG, "open ${if (h.reused) "reused" else "new"} handle " +
             "pos=${dataSpec.position} in ${SystemClock.elapsedRealtime() - startedAt}ms " +
             "— ${Uri.decode(dataSpec.uri.lastPathSegment ?: "")}")
 
         opened = true
         transferStarted(dataSpec)
-        return@synchronized bytesRemaining
+        return@synchronized requested
+    }
+
+    private fun acquireHandle(key: String, position: Long): SmbHandleCache.Handle {
+        val cached = SmbHandleCache.take(key)
+        if (cached != null) {
+            // If the cached length is too short, check again on a fresh handle
+            // before reporting out of range: the file may have grown.
+            if (position <= cached.length) {
+                try {
+                    cached.raf.seek(position)
+                    return cached
+                } catch (_: Exception) { /* retry once with a fresh handle */ }
+            }
+            SmbHandleCache.closeQuietly(cached)
+        }
+        val raf = openFile(key)
+        try {
+            val length = raf.length()
+            if (position > length) {
+                throw DataSourceException(PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE)
+            }
+            raf.seek(position)
+            return SmbHandleCache.Handle(key, raf, length, reused = false)
+        } catch (t: Throwable) {
+            try { raf.close() } catch (e: Exception) { t.addSuppressed(e) }
+            throw t
+        }
     }
 
     override fun read(buffer: ByteArray, offset: Int, length: Int): Int = synchronized(lock) {
         if (length == 0) return@synchronized 0
-        if (readAheadPos >= readAheadLen && bytesRemaining == 0L) {
-            return@synchronized C.RESULT_END_OF_INPUT
-        }
-
         if (readAheadPos >= readAheadLen) {
-            val isUnbounded = bytesRemaining == C.LENGTH_UNSET.toLong()
-            val want = if (isUnbounded) READ_AHEAD_BYTES
-                       else minOf(bytesRemaining, READ_AHEAD_BYTES.toLong()).toInt()
+            val want = minOf(bytesRemaining, READ_AHEAD_BYTES.toLong()).toInt()
             if (want <= 0) return@synchronized C.RESULT_END_OF_INPUT
 
             val buf = readAhead ?: ByteArray(READ_AHEAD_BYTES).also { readAhead = it }
             val read = try {
                 handle?.raf?.read(buf, 0, want) ?: -1
-            } catch (e: IOException) {
+            } catch (e: Exception) {
                 // Do not hand a handle that just failed back to the cache.
                 handle?.broken = true
                 throw IOException(e)
@@ -124,7 +130,7 @@ class SmbDataSource : BaseDataSource(/* isNetwork = */ true) {
             readAheadLen = read
             // Account for everything fetched now; the caller consumes it from the
             // buffer over the following reads, which must not decrement it again.
-            if (!isUnbounded) bytesRemaining -= read
+            bytesRemaining -= read
         }
 
         val bytesRead = minOf(length, readAheadLen - readAheadPos)
@@ -139,6 +145,7 @@ class SmbDataSource : BaseDataSource(/* isNetwork = */ true) {
 
     override fun close() = synchronized(lock) {
         uri = null
+        bytesRemaining = 0
         readAheadPos = 0
         readAheadLen = 0
         val h = handle
@@ -182,7 +189,7 @@ object SmbHandleCache {
 
     class Handle(
         val key: String,
-        val raf: SmbRandomAccessFile,
+        val raf: SmbRandomAccess,
         val length: Long,
         var reused: Boolean,
     ) {
@@ -222,6 +229,6 @@ object SmbHandleCache {
     }
 
     fun closeQuietly(h: Handle) {
-        try { h.raf.close() } catch (e: Exception) { Log.d(TAG, "close failed: ${e.message}") }
+        try { h.raf.close() } catch (e: Exception) { Log.d(TAG, "close failed: ${e.javaClass.simpleName}") }
     }
 }

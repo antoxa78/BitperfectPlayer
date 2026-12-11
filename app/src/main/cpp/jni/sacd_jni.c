@@ -45,67 +45,53 @@ static jstring new_status(JNIEnv *env, const char *fmt, ...)
     return (*env)->NewStringUTF(env, buf);
 }
 
-/* Appends a JSON string literal (escapes " and \, drops control chars). */
-static void json_append_string(char *dst, size_t cap, const char *s)
+/* Values come from bounded SACD text fields. Keep the existing control-char policy. */
+static void json_write_string(FILE *out, const char *s)
 {
-    size_t n = 0;
-    for (const char *p = s; *p && n + 1 < cap; p++) {
+    fputc('"', out);
+    for (const char *p = s; p && *p; p++) {
         unsigned char c = (unsigned char)*p;
         if (c < 0x20) continue;
-        if (c == '"' || c == '\\') {
-            if (n + 2 >= cap) break;
-            dst[n++] = '\\';
-        }
-        dst[n++] = (char)c;
+        if (c == '"' || c == '\\') fputc('\\', out);
+        fputc(c, out);
     }
-    dst[n] = '\0';
+    fputc('"', out);
 }
 
 static jstring album_info_to_json(JNIEnv *env, const sacd_album_info_t *info)
 {
-    char *json = malloc(64 * 1024);
-    size_t cap = 64 * 1024;
-    if (!json) return new_status(env, "ERR OOM");
+    char *json = NULL;
+    size_t size = 0;
+    FILE *out = open_memstream(&json, &size);
+    if (!out) return new_status(env, "ERR OOM");
 
-    int n = snprintf(json, cap,
+    fprintf(out,
         "{\"area\":%d,\"track_count\":%d,\"channel_count\":%d,"
-        "\"dsd_rate_hz\":%d,\"dst\":%d,\"album_title\":\"",
+        "\"dsd_rate_hz\":%d,\"dst\":%d,\"album_title\":",
         info->area, info->track_count, info->channel_count,
         info->dsd_rate_hz, info->dst);
-    if (info->album_title) {
-        size_t used = (size_t)n;
-        json_append_string(json + used, cap - used, info->album_title);
-        n = (int)strlen(json);
-    }
-    n += snprintf(json + n, cap - (size_t)n,
-        "\",\"album_artist\":\"");
-    if (info->album_artist) {
-        json_append_string(json + (size_t)n, cap - (size_t)n, info->album_artist);
-        n = (int)strlen(json);
-    }
-    n += snprintf(json + n, cap - (size_t)n, "\",\"tracks\":[");
+    json_write_string(out, info->album_title);
+    fputs(",\"album_artist\":", out);
+    json_write_string(out, info->album_artist);
+    fputs(",\"tracks\":[", out);
 
     for (int i = 0; i < info->track_count; i++) {
-        n += snprintf(json + n, cap - (size_t)n, "%s{\"title\":\"",
-                      i ? "," : "");
-        if (info->track_title && info->track_title[i]) {
-            json_append_string(json + (size_t)n, cap - (size_t)n, info->track_title[i]);
-            n = (int)strlen(json);
-        }
-        n += snprintf(json + n, cap - (size_t)n, "\",\"artist\":\"");
-        if (info->track_artist && info->track_artist[i]) {
-            json_append_string(json + (size_t)n, cap - (size_t)n, info->track_artist[i]);
-            n = (int)strlen(json);
-        }
+        if (i) fputc(',', out);
+        fputs("{\"title\":", out);
+        json_write_string(out, info->track_title ? info->track_title[i] : NULL);
+        fputs(",\"artist\":", out);
+        json_write_string(out, info->track_artist ? info->track_artist[i] : NULL);
         unsigned long long dur = info->track_duration_ms ? info->track_duration_ms[i] : 0ull;
-        n += snprintf(json + n, cap - (size_t)n, "\",\"duration_ms\":%llu}",
-                      dur);
+        fprintf(out, ",\"duration_ms\":%llu}", dur);
     }
-    n += snprintf(json + n, cap - (size_t)n, "]}");
+    fputs("]}", out);
 
-    jstring out = (*env)->NewStringUTF(env, json);
+    int failed = ferror(out);
+    if (fclose(out) != 0) failed = 1;
+    jstring result = failed ? new_status(env, "ERR writing album metadata") :
+                              (*env)->NewStringUTF(env, json);
     free(json);
-    return out;
+    return result;
 }
 
 JNIEXPORT jstring JNICALL

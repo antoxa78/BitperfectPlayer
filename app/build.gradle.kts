@@ -1,4 +1,6 @@
 import java.util.Properties
+import java.security.KeyStore
+import java.security.MessageDigest
 
 plugins {
     alias(libs.plugins.android.application)
@@ -27,8 +29,8 @@ android {
         applicationId = "com.github.antoxa78.bitperfectplayer"
         minSdk = 28
         targetSdk = 36
-        versionCode = 79
-        versionName = "3.2.0-beta10"
+        versionCode = 80
+        versionName = "3.2.0-beta11"
 
         buildConfigField("long", "BUILD_TIME", "${System.currentTimeMillis()}L")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -56,13 +58,11 @@ android {
     }
 
     signingConfigs {
-        if (prop("RELEASE_STORE_FILE") != null) {
-            create("release") {
-                storeFile = file(prop("RELEASE_STORE_FILE")!!)
-                storePassword = prop("RELEASE_STORE_PASSWORD")!!
-                keyAlias = prop("RELEASE_KEY_ALIAS")!!
-                keyPassword = prop("RELEASE_KEY_PASSWORD")!!
-            }
+        create("release") {
+            storeFile = providers.gradleProperty("RELEASE_STORE_FILE").orNull?.let { file(it) }
+            storePassword = providers.gradleProperty("RELEASE_STORE_PASSWORD").orNull
+            keyAlias = providers.gradleProperty("RELEASE_KEY_ALIAS").orNull
+            keyPassword = providers.gradleProperty("RELEASE_KEY_PASSWORD").orNull
         }
     }
 
@@ -82,8 +82,7 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            signingConfig = signingConfigs.findByName("release")
-                ?: signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName("release")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -118,6 +117,28 @@ dependencies {
     testImplementation(libs.junit)
     androidTestImplementation(libs.androidx.espresso.core)
     androidTestImplementation(libs.androidx.junit)
+}
+
+// Validate only for release packaging; contributors can build debug without signing secrets.
+val verifyReleaseIdentity = tasks.register("verifyReleaseIdentity") {
+    doFirst {
+        val signing = android.signingConfigs.getByName("release")
+        val store = requireNotNull(signing.storeFile) { "Global RELEASE_STORE_FILE is required for distribution" }
+        require(!signing.storePassword.isNullOrEmpty() && !signing.keyPassword.isNullOrEmpty() && !signing.keyAlias.isNullOrEmpty()) {
+            "The global release signing configuration is incomplete"
+        }
+        val certificate = KeyStore.getInstance(store, signing.storePassword!!.toCharArray())
+            .getCertificate(signing.keyAlias) ?: error("Global release certificate not found")
+        val digest = MessageDigest.getInstance("SHA-256").digest(certificate.encoded)
+        val expected = "4274337d884c7468183ad65993d1b05eb6e47ee47196f6c4365ffbd378776d86"
+        check(digest.joinToString("") { "%02x".format(it) } == expected) {
+            "Release signer does not match the distributed player"
+        }
+    }
+}
+
+tasks.matching { it.name in setOf("packageRelease", "signReleaseBundle", "validateSigningRelease") }.configureEach {
+    dependsOn(verifyReleaseIdentity)
 }
 
 // Defensive version pin: keep the whole media3 stack on 1.5.1. The vendored

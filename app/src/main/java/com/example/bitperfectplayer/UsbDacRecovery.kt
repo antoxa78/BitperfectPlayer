@@ -167,7 +167,7 @@ object UsbDacRecovery {
             // resulting UsbAttachActivity instances pull the player UI over Idan.
             // This marker is read across processes (monitor → main).
             markUiSuppressed(context)
-            val forced = UsbAudioDevice.getInstance(context).forceHostControllerRebind(name)
+            val forced = UsbAudioDevice.getInstance(context).forceHostControllerRebind(dac)
             if (!forced) {
                 Log.w(TAG, "Host-controller rebind failed (root required)")
                 return false

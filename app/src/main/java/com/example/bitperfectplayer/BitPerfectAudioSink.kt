@@ -47,7 +47,7 @@ class BitPerfectAudioSink(
     private var routedDevice: AudioDeviceInfo? = null
     private var directFrameSize = 0
     private var directWrittenFrames = 0L
-    private var directBasePlaybackHead = 0L
+    private val directHead = DirectPlaybackHead()
     private var directStartMediaTimeUs = C.TIME_UNSET
     private var directEnded = false
     private var playing = false
@@ -190,7 +190,7 @@ class BitPerfectAudioSink(
             pendingConverted = null
             directFrameSize = Util.getPcmFrameSize(directOutputEncoding, format.channelCount)
             directWrittenFrames = 0L
-            directBasePlaybackHead = 0L
+            directHead.reset(0)
             directStartMediaTimeUs = C.TIME_UNSET
             directEnded = false
             return
@@ -224,12 +224,9 @@ class BitPerfectAudioSink(
         val track = directTrack ?: return true
         if (!playing) return false  // paused: finish the drain after play()
         if (!directStopIssued) {
-            try { track.stop() } catch (_: Exception) { return true }
-            directStopIssued = true
-            drainStartedMs = android.os.SystemClock.elapsedRealtime()
+            stopForDrain(track)
         }
-        val head = (track.playbackHeadPosition.toLong() and 0xFFFFFFFFL) - directBasePlaybackHead
-        if (head >= directWrittenFrames) return true
+        if (playedFrames() >= directWrittenFrames) return true
         // Never wedge the renderer on a track whose position stops moving.
         return android.os.SystemClock.elapsedRealtime() - drainStartedMs > DRAIN_TIMEOUT_MS
     }
@@ -307,8 +304,7 @@ class BitPerfectAudioSink(
             // can hold those frames back and isEnded() never becomes true.
             val track = directTrack
             if (track != null && !directStopIssued && pendingConverted == null) {
-                try { track.stop() } catch (_: Exception) {}
-                directStopIssued = true
+                stopForDrain(track)
             }
         } else {
             delegate.playToEndOfStream()
@@ -436,7 +432,7 @@ class BitPerfectAudioSink(
             }
             pendingConverted = null
             directWrittenFrames = 0L
-            directBasePlaybackHead = directTrack?.playbackHeadPosition?.toLong()?.and(0xFFFFFFFFL) ?: 0L
+            directHead.reset(directTrack?.playbackHeadPosition?.toLong()?.and(0xFFFFFFFFL) ?: 0L)
             directStartMediaTimeUs = C.TIME_UNSET
             directEnded = false
             directStopIssued = false
@@ -520,7 +516,7 @@ class BitPerfectAudioSink(
             directConfig = config
             directMixerBitPerfect = mixerBitPerfect
             directTrackClearGen = clearGenBefore
-            directBasePlaybackHead = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+            directHead.reset(track.playbackHeadPosition.toLong() and 0xFFFFFFFFL)
             listener?.onAudioTrackInitialized(config)
             if (playing) track.play()
         } catch (e: Exception) {
@@ -567,20 +563,34 @@ class BitPerfectAudioSink(
         if (config != null) listener?.onAudioTrackReleased(config)
     }
 
+    private fun stopForDrain(track: AudioTrack) {
+        val presented = playedFrames()
+        drainStartedMs = android.os.SystemClock.elapsedRealtime()
+        directHead.stop(presented, drainStartedMs)
+        try { track.stop() } catch (_: Exception) { directHead.stop(directWrittenFrames, drainStartedMs) }
+        directStopIssued = true
+    }
+
     private fun playedFrames(): Long {
         val track = directTrack ?: return 0L
         val rate = directFormat?.sampleRate ?: 0
+        if (directStopIssued) {
+            return directHead.drainedFrames(android.os.SystemClock.elapsedRealtime(), rate, directWrittenFrames)
+        }
+        val raw = track.playbackHeadPosition.toLong() and 0xffffffffL
+        val head = directHead.frames(raw)
         val frames = if (playing && rate > 0 && track.getTimestamp(audioTimestamp)) {
             // The timestamp describes the frame presented at nanoTime, which
             // can be tens of ms old: advance it to "now" so the position moves
             // smoothly instead of in steps.
             val ageNs = System.nanoTime() - audioTimestamp.nanoTime
-            audioTimestamp.framePosition + if (ageNs > 0) ageNs * rate / 1_000_000_000L else 0L
+            val timestampDelta = (audioTimestamp.framePosition - raw).toInt()
+            head + timestampDelta + if (ageNs > 0) ageNs * rate / 1_000_000_000L else 0L
         } else {
-            track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+            head
         }
         // Never report more than was actually written.
-        return (frames - directBasePlaybackHead).coerceIn(0L, directWrittenFrames)
+        return frames.coerceIn(0L, directWrittenFrames)
     }
 
     private fun framesToDurationUs(frames: Long): Long {

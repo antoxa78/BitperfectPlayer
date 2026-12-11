@@ -12,7 +12,6 @@ import android.hardware.usb.UsbInterface
 import android.hardware.usb.UsbManager
 import android.os.Build
 import android.util.Log
-import java.io.File
 
 
 /**
@@ -726,7 +725,7 @@ class UsbAudioDevice private constructor(private val context: Context) {
 
         // Capture the device while it is still known (closeDevice() below nulls
         // currentDevice). The audio interface ids are needed for the best-effort
-        // USBDEVFS_CONNECT; the product name for the sysfs fallback.
+        // USBDEVFS_CONNECT; the usbfs address identifies the sysfs fallback.
         val device = currentDevice
         val productNameForRebind = device?.productName
         val audioInterfaceIds = device?.let { d ->
@@ -794,28 +793,9 @@ class UsbAudioDevice private constructor(private val context: Context) {
 
         // Fallback: a genuine sysfs unbind/bind — the only reliable rebind, but it
         // needs root and degrades silently without it.
-        forceKernelRebind(productNameForRebind)
+        if (device != null) forceKernelRebind(device)
     }
 
-    /**
-     * Force the kernel to re-probe snd-usb-audio via a sysfs unbind/bind of the
-     * USB device — a genuine disconnect/reconnect that the USB core always
-     * processes, unlike [UsbAudioStream.nativeUsbResetOnly] (USBDEVFS_RESET),
-     * which on Amlogic SoCs re-enumerates the device at the bus level but does
-     * not cause the kernel audio driver to re-bind (on-device evidence:
-     * AudioDeviceCallback fires but /dev/snd never gains the USB card, so other
-     * apps remain silent until a physical unplug/replug).
-     *
-     * Must be called only AFTER [closeDevice] so no fd is still holding the
-     * interfaces (the kernel refuses to unbind a claimed device). The unbind
-     * removes the device from the bus, the bind re-probes it — snd-usb-audio
-     * then binds and /dev/snd gains the card. Bounded: every sysfs touch is
-     * best-effort and failures degrade to the pre-existing behavior (a silent
-     * USB DAC for other apps) rather than throwing into the exit path.
-     *
-     * @param productName The device product name captured before close, used to
-     *                    locate the device's sysfs node (e.g. "Audalytic DR70").
-     */
     /**
      * Force the kernel to re-probe snd-usb-audio via a sysfs unbind/bind of the
      * USB device — a GENUINE disconnect/reconnect that the USB core always
@@ -836,32 +816,20 @@ class UsbAudioDevice private constructor(private val context: Context) {
      *
      * Must be called only AFTER [closeDevice] so no fd is still holding the
      * interfaces (the kernel refuses to unbind a claimed device).
-     *
-     * @param productName The device product name captured before close, used to
-     *                    locate the device's sysfs node (/sys/bus/usb/devices/N-N.N).
      */
-    private fun forceKernelRebind(productName: String?) {
-        if (productName.isNullOrBlank()) {
-            Log.w(TAG, "forceKernelRebind: no product name to match against — skipping")
-            return
-        }
-        val sysfsDevices = File("/sys/bus/usb/devices")
-        if (!sysfsDevices.exists() || !sysfsDevices.canRead()) {
-            // The SELinux policy on this box blocks read ("not permitted to read...")
-            // and, with root, the shell can still list the node even though the app
-            // cannot — so try to discover the node through su too.
-            Log.w(TAG, "forceKernelRebind: /sys/bus/usb/devices not readable directly — will try via su")
-        }
-        val busId = findSysfsBusId(productName, sysfsDevices)
+    private fun forceKernelRebind(device: UsbDevice) {
+        val busId = UsbRecoverySysfs.devicePath(device.deviceName, device.vendorId, device.productId)?.name
         if (busId == null) {
-            Log.w(TAG, "forceKernelRebind: no sysfs node matching '$productName' — skipping")
+            Log.w(TAG, "forceKernelRebind: could not resolve ${device.deviceName}")
             return
         }
-        Log.i(TAG, "forceKernelRebind: forcing kernel re-probe of $busId ($productName)")
-        if (writeSysfs("/sys/bus/usb/drivers/usb/unbind", busId, "unbind $busId")) {
+        Log.i(TAG, "forceKernelRebind: forcing kernel re-probe of $busId")
+        if (UsbRecoverySysfs.write(UsbRecoverySysfs.Driver.USB, busId, bind = false)) {
             // Give the kernel a moment to finish the detach before re-adding.
             runCatching { Thread.sleep(200) }
-            writeSysfs("/sys/bus/usb/drivers/usb/bind", busId, "bind $busId")
+            if (!UsbRecoverySysfs.write(UsbRecoverySysfs.Driver.USB, busId, bind = true)) {
+                Log.w(TAG, "forceKernelRebind: bind failed for $busId")
+            }
         } else {
             Log.w(TAG, "forceKernelRebind: unbind failed (direct and su) — device left as-is; " +
                     "other apps will need a physical replug")
@@ -885,93 +853,31 @@ class UsbAudioDevice private constructor(private val context: Context) {
      * requires root (writes sysfs through `su`). Call it only as an explicit
      * last resort. Returns true when both sysfs writes were accepted.
      */
-    fun forceHostControllerRebind(productName: String?): Boolean {
-        if (productName.isNullOrBlank()) return false
-        val busId = findSysfsBusId(productName, File("/sys/bus/usb/devices")) ?: run {
-            Log.w(TAG, "forceHostControllerRebind: no sysfs node for '$productName'")
+    fun forceHostControllerRebind(device: UsbDevice): Boolean {
+        val path = UsbRecoverySysfs.devicePath(device.deviceName, device.vendorId, device.productId) ?: return false
+        val controller = UsbRecoverySysfs.controller(path)
+        if (controller == null) {
+            Log.w(TAG, "forceHostControllerRebind: no xhci-hcd controller in '$path'")
             return false
         }
-        val devicePath = "/sys/bus/usb/devices/$busId"
-        val realPath = runShellCapture("readlink -f '$devicePath'")
-            ?: runCatching { File(devicePath).canonicalPath }.getOrNull()
-        val controller = realPath
-            ?.split('/')
-            ?.firstOrNull { it.startsWith("xhci-hcd.") }
-        if (controller.isNullOrBlank()) {
-            Log.w(TAG, "forceHostControllerRebind: no xhci-hcd controller in '$realPath'")
-            return false
-        }
-        Log.i(TAG, "forceHostControllerRebind: $controller (for $busId / $productName)")
-        if (!writeSysfs("/sys/bus/platform/drivers/xhci-hcd/unbind", controller,
-                "host unbind $controller")) {
+        Log.i(TAG, "forceHostControllerRebind: $controller (for ${path.name})")
+        if (!UsbRecoverySysfs.write(UsbRecoverySysfs.Driver.XHCI, controller, bind = false)) {
             Log.w(TAG, "forceHostControllerRebind: host unbind failed — no root?")
             return false
         }
         runCatching { Thread.sleep(200) }
-        val bound = writeSysfs("/sys/bus/platform/drivers/xhci-hcd/bind", controller,
-            "host bind $controller")
+        val bound = UsbRecoverySysfs.write(UsbRecoverySysfs.Driver.XHCI, controller, bind = true)
         if (!bound) Log.w(TAG, "forceHostControllerRebind: host bind failed")
         return bound
     }
 
-    private fun findSysfsBusId(productName: String, sysfsDevices: File): String? {
-        // Direct scan (app-readable sysfs or root uid).
-        val direct = runCatching {
-            sysfsDevices.listFiles()?.firstOrNull { dir ->
-                val product = File(dir, "product").takeIf { it.exists() }?.readText()?.trim()
-                product != null && product.contains(productName, ignoreCase = true)
-            }?.name
-        }.getOrNull()
-        if (direct != null) return direct
-        // Via su: have the shell scan and echo the node name back.
-        val out = runShellCapture(
-            "for p in /sys/bus/usb/devices/*/product; do " +
-                "if grep -qi \"$productName\" \"\$p\"; then basename \$(dirname \"\$p\"); break; fi; done"
-        ) ?: return null
-        return out.trim().ifEmpty { null }
-    }
-
-    /** Write value -> path, trying a direct write first, then escalating via su. */
-    private fun writeSysfs(path: String, value: String, tag: String): Boolean {
-        try {
-            File(path).writeText(value)
-            Log.i(TAG, "forceKernelRebind: $tag OK (direct) — ${path} <- $value")
-            return true
-        } catch (direct: Exception) {
-            Log.i(TAG, "forceKernelRebind: $tag direct write failed (${direct.message}) — trying su")
-        }
-        val ok = runShell(
-            "echo '$value' > '$path'"
-        )
-        Log.i(TAG, "forceKernelRebind: $tag via su ok=$ok")
-        return ok
-    }
-
-    private fun runShell(command: String): Boolean {
-        return runCatching {
-            val p = ProcessBuilder("su", "-c", command).start()
-            val out = p.inputStream.readBytes().toString(Charsets.UTF_8).trim()
-            val err = p.errorStream.readBytes().toString(Charsets.UTF_8).trim()
-            val code = p.waitFor()
-            Log.i(TAG, "forceKernelRebind: su -c '$command' -> exit=$code out='$out' err='$err'")
-            code == 0
-        }.getOrElse { e ->
-            Log.w(TAG, "forceKernelRebind: no usable su (${e.message})")
-            false
-        }
-    }
-
-    /** Run a plain shell command, returning its stdout (or null if su is unavailable). */
-    private fun runShellCapture(command: String): String? {
-        return runCatching {
-            val p = ProcessBuilder("su", "-c", command).start()
-            val out = p.inputStream.readBytes().toString(Charsets.UTF_8).trim()
-            p.waitFor()
-            out
-        }.getOrElse { e ->
-            Log.w(TAG, "forceKernelRebind: no usable su for shell command (${e.message})")
-            null
-        }
+    /** Compatibility for callers that only retained a name: never guess between matching DACs. */
+    fun forceHostControllerRebind(productName: String?): Boolean {
+        if (productName.isNullOrBlank()) return false
+        val device = usbManager.deviceList.values.singleOrNull {
+            it.hasAudioPlaybackStream() && it.productName == productName
+        } ?: return false
+        return forceHostControllerRebind(device)
     }
 
     /**

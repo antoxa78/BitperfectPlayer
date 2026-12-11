@@ -1,7 +1,8 @@
 package com.example.bitperfectplayer
 
 import android.content.res.AssetFileDescriptor
-import android.os.ParcelFileDescriptor
+import android.system.ErrnoException
+import android.system.Os
 import jcifs.smb.SmbFile
 import jcifs.smb.SmbRandomAccessFile
 import java.io.IOException
@@ -103,33 +104,36 @@ class SmbSacdRandomAccess(private val smbFile: SmbFile) : SacdRandomAccess {
  * used rather than a read-and-discard.
  */
 class ContentResolverRandomAccess(
-    private val afd: AssetFileDescriptor
+    private val afd: AssetFileDescriptor,
 ) : SacdRandomAccess {
-    private val handle = ParcelFileDescriptor.AutoCloseInputStream(afd.parcelFileDescriptor)
-    private val channel = handle.channel
+    private val startOffset = afd.startOffset
+    private val assetLength = afd.length
 
     @Synchronized
     override fun read(offset: Long, buffer: ByteArray, length: Int): Int {
-        val want = minOf(length, buffer.size)
-        channel.position(offset)
+        require(offset >= 0 && length >= 0)
+        val remaining = if (assetLength >= 0) assetLength - offset else Long.MAX_VALUE
+        val want = minOf(length.toLong(), buffer.size.toLong(), remaining)
+        if (want <= 0 || offset > Long.MAX_VALUE - startOffset) return 0
+        val position = startOffset + offset
         var done = 0
-        while (done < want) {
-            val n = handle.read(buffer, done, want - done)
-            if (n <= 0) break
-            done += n
+        try {
+            while (done < want) {
+                val n = Os.pread(afd.fileDescriptor, buffer, done, want.toInt() - done, position + done)
+                if (n <= 0) break
+                done += n
+            }
+        } catch (e: ErrnoException) {
+            throw IOException("Cannot read document asset", e)
         }
         return done
     }
 
     @Synchronized
-    override fun length(): Long = afd.length
+    override fun length(): Long = assetLength
 
     @Synchronized
     override fun close() {
-        try {
-            handle.close()
-        } catch (_: IOException) {
-        }
         afd.close()
     }
 }

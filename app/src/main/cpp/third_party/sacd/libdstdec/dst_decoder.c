@@ -40,372 +40,191 @@
   madler@alumni.caltech.edu
  */
 
-/*
-  Although mostly unrecognizable; the parallelization code has been borrowed 
-  from "pigz" (parallel zlib) made by Mark Adler, credits for the usage of 
-  "yarn" and this threading code go to him!
-*/
-
-#include <stdlib.h>
-#include <assert.h>
-#ifndef __APPLE__
-#include <malloc.h>
-#endif
+/* Android player adaptation: each reader owns its workers, writer and frame slots. */
+#include <limits.h>
 #include <pthread.h>
+#include <stdlib.h>
 #include <string.h>
-#ifdef __linux__
-#include <sys/sysinfo.h>
-#endif
-
-#include <logging.h>
+#include <unistd.h>
 
 #include "dst_decoder.h"
-#include "yarn.h"
-#include "buffer_pool.h"
 #include "dst_fram.h"
 #include "dst_init.h"
 
-#ifdef __APPLE__
-#include <sys/sysctl.h>
-#endif
+#define MAX_DST_FRAME_BYTES (64 * 1024)
 
-/* -- parallel decoding -- */
+typedef struct {
+    size_t input_size;
+    int ready, error;
+    uint8_t input[MAX_DST_FRAME_BYTES];
+    uint8_t output[];
+} frame_slot_t;
 
-/* decode or write job (passed from decode list to write list) -- if seq is
-   equal to -1, decode_thread is instructed to return; if more is false then
-   this is the last chunk, which after writing tells write_thread to return */
-typedef struct job_t
-{
-    long seq;                                 /* sequence number */
-    int error;                                /* an error code (eg. DST decoding error) */
-    int more;                                 /* true if this is not the last chunk */
-    buffer_pool_space_t *in;                  /* input DST data to decode */
-    buffer_pool_space_t *out;                 /* resulting DSD decoded data */
-    struct job_t *next;                       /* next job in the list (either list) */
-} 
-job_t;
+typedef struct {
+    dst_decoder_t *owner;
+    ebunch codec;
+} decode_worker_t;
 
-struct dst_decoder_s
-{
-    int procs;            /* maximum number of compression threads (>= 1) */
-    int channel_count;
-
-    int sequence;       /* each job get's a unique sequence number */
-
-    /* input and output buffer pools */
-    buffer_pool_t in_pool;
-    buffer_pool_t out_pool;
-
-    /* list of decode jobs (with tail for appending to list) */
-    lock *decode_have;   /* number of decode jobs waiting */
-    job_t *decode_head, **decode_tail;
-
-    /* list of write jobs */
-    lock *write_first;    /* lowest sequence number in list */
-    job_t *write_head;
-
-    /* number of decoding threads running */
-    int cthreads;
-
-    /* write thread if running */
-    thread *writeth;
-
-    frame_decoded_callback_t frame_decoded_callback;
-    frame_error_callback_t frame_error_callback;
+struct dst_decoder_s {
+    int channels;
+    size_t output_size;
+    frame_decoded_callback_t decoded;
+    frame_error_callback_t error;
     void *userdata;
+
+    pthread_t writer, *workers;
+    size_t worker_count, worker_limit;
+    pthread_mutex_t mutex;
+    pthread_cond_t work, progress;
+    int closing;
+    /* A slot stays owned from submit through completion of the writer callback. */
+    frame_slot_t **slots;
+    size_t capacity;
+    uint64_t submitted, claimed, delivered;
 };
 
-static unsigned processor_count(void)
+static void *decode_thread(void *arg)
 {
-#if defined(_WIN32)
-    return pthread_num_processors_np();
-#elif defined(__linux__)
-    return get_nprocs();
-#elif defined(__APPLE__) || defined(__FreeBSD__)
-    int count;
-    size_t size=sizeof(count);
-    return sysctlbyname("hw.ncpu",&count,&size,NULL,0) ? 1 : count;
-#endif
-}
+    decode_worker_t *worker = arg;
+    dst_decoder_t *d = worker->owner;
+    pthread_mutex_lock(&d->mutex);
+    for (;;) {
+        while (d->claimed == d->submitted && !d->closing)
+            pthread_cond_wait(&d->work, &d->mutex);
+        if (d->claimed == d->submitted) break;
+        uint64_t seq = d->claimed++;
+        frame_slot_t *slot = d->slots[seq % d->capacity];
+        pthread_mutex_unlock(&d->mutex);
 
-/* setup job lists (call from main thread) */
-static void setup_decoding_jobs(dst_decoder_t *dst_decoder)
-{
-    /* set up only if not already set up*/
-    if (dst_decoder->decode_have != NULL)
-        return;
-
-    /* allocate locks and initialize lists */
-    dst_decoder->decode_have = new_lock(0);
-    dst_decoder->decode_head = NULL;
-    dst_decoder->decode_tail = &dst_decoder->decode_head;
-    dst_decoder->write_first = new_lock(-1);
-    dst_decoder->write_head = NULL;
-
-    /* initialize buffer pools */
-    buffer_pool_create(&dst_decoder->in_pool, 64 * 1024, (dst_decoder->procs << 1) + 2);
-    buffer_pool_create(&dst_decoder->out_pool, 64 * 1024, -1);
-}
-
-/* command the decode threads to all return, then join them all (call from
-   main thread), free all the thread-related resources */
-static void finish_decoding_jobs(dst_decoder_t *dst_decoder)
-{
-    job_t job;
-    int caught;
-
-    /* only do this once */
-    if (dst_decoder->decode_have == NULL)
-        return;
-
-    /* command all of the extant decode threads to return */
-    possess(dst_decoder->decode_have);
-    job.error = 0;
-    job.seq = -1;
-    job.next = NULL;
-    dst_decoder->decode_head = &job;
-    dst_decoder->decode_tail = &(job.next);
-    twist(dst_decoder->decode_have, BY, +1);       /* will wake them all up */
-
-    /* join all of the decode threads, verify they all came back */
-    caught = join_all();
-    LOG(lm_main, LOG_NOTICE, ("-- joined %d decode threads", caught));
-    assert(caught == dst_decoder->cthreads);
-    dst_decoder->cthreads = 0;
-
-    /* free the resources */
-    caught = buffer_pool_free(&dst_decoder->out_pool);
-    LOG(lm_main, LOG_NOTICE, ("-- freed %d output buffers", caught));
-    caught = buffer_pool_free(&dst_decoder->in_pool);
-    LOG(lm_main, LOG_NOTICE, ("-- freed %d input buffers", caught));
-    free_lock(dst_decoder->write_first);
-    free_lock(dst_decoder->decode_have);
-    dst_decoder->decode_have = NULL;
-}
-
-/* get the next decoding job from the head of the list, decode and compute
-   the check value on the input, and put a job in the write list with the
-   results -- keep looking for more jobs, returning when a job is found with a
-   sequence number of -1 (leave that job in the list for other incarnations to
-   find) */
-static void decode_thread(void *userdata)
-{
-    job_t *job;                /* job pulled and working on */ 
-    job_t *here, **prior;      /* pointers for inserting in write list */ 
-    ebunch      D;
-    dst_decoder_t *dst_decoder = (dst_decoder_t *) userdata;
-
-    if (DST_InitDecoder(&D, dst_decoder->channel_count, 64) != 0)
-    {
-        pthread_exit(0);
+        slot->error = DST_FramDSTDecode(slot->input, slot->output, (int)slot->input_size,
+                                        (int)(seq & INT_MAX), &worker->codec);
+        pthread_mutex_lock(&d->mutex);
+        slot->ready = 1;
+        if (seq == d->delivered) pthread_cond_broadcast(&d->progress);
     }
+    pthread_mutex_unlock(&d->mutex);
+    DST_CloseDecoder(&worker->codec);
+    free(worker);
+    return NULL;
+}
 
-    /* keep looking for work */
-    for(;;)
-    {
-        /* get a job */
-        possess(dst_decoder->decode_have);
-        wait_for(dst_decoder->decode_have, NOT_TO_BE, 0);
-        job = dst_decoder->decode_head;
-        assert(job != NULL);
-        if (job->seq == -1)
-            break;
-        dst_decoder->decode_head = job->next;
-        if (job->next == NULL)
-            dst_decoder->decode_tail = &dst_decoder->decode_head;
-        twist(dst_decoder->decode_have, BY, -1);
-
-        /* got a job */
-        //LOG(lm_main, LOG_NOTICE, ("-- decoding #%ld", job->seq));
-
-        if (job->more)
-        {
-            job->out = buffer_pool_get_space(&dst_decoder->out_pool);
-
-            /* Save the error for later, so that the write_thread can output them in DST frame order */
-            job->error = DST_FramDSTDecode(job->in->buf, job->out->buf, job->in->len, job->seq, &D); 
-            if (job->error != DSTErr_NoError)
-                LOG(lm_main, LOG_ERROR, ("ERROR: %s on frame: %d", DST_GetErrorMessage(job->error), D.FrameHdr.FrameNr));
-
-            job->out->len = (size_t)(MAX_DSDBITS_INFRAME / 8 * dst_decoder->channel_count);
-            buffer_pool_drop_space(job->in);
-
-            //LOG(lm_main, LOG_NOTICE, ("-- decoded #%ld%s", job->seq, job->more ? "" : " (last)"));
+static void *write_thread(void *arg)
+{
+    dst_decoder_t *d = arg;
+    pthread_mutex_lock(&d->mutex);
+    for (;;) {
+        if (d->closing && d->delivered == d->submitted) break;
+        frame_slot_t *slot = d->slots[d->delivered % d->capacity];
+        if (!slot || !slot->ready) {
+            pthread_cond_wait(&d->progress, &d->mutex);
+            continue;
         }
+        int frame_number = (int)(d->delivered & INT_MAX);
+        pthread_mutex_unlock(&d->mutex);
+        if (slot->error && d->error)
+            d->error(frame_number, slot->error, DST_GetErrorMessage(slot->error), d->userdata);
+        d->decoded(slot->output, d->output_size, d->userdata);
+        pthread_mutex_lock(&d->mutex);
+        slot->ready = 0;
+        ++d->delivered;
+        pthread_cond_broadcast(&d->progress);
+    }
+    pthread_mutex_unlock(&d->mutex);
+    return NULL;
+}
 
-        /* insert write job in list in sorted order, alert write thread */
-        possess(dst_decoder->write_first);
-        prior = &dst_decoder->write_head;
-        while ((here = *prior) != NULL) 
-        {
-            if (here->seq > job->seq)
-                break;
-            prior = &(here->next);
+static int start_worker(dst_decoder_t *d)
+{
+    decode_worker_t *worker = malloc(sizeof(*worker));
+    if (!worker) return -1;
+    worker->owner = d;
+    if (DST_InitDecoder(&worker->codec, d->channels, 64) != 0) {
+        free(worker);
+        return -1;
+    }
+    if (pthread_create(&d->workers[d->worker_count], NULL, decode_thread, worker) != 0) {
+        DST_CloseDecoder(&worker->codec);
+        free(worker);
+        return -1;
+    }
+    ++d->worker_count;
+    return 0;
+}
+
+dst_decoder_t *dst_decoder_create(int channels, frame_decoded_callback_t decoded,
+                                  frame_error_callback_t error, void *userdata)
+{
+    if (channels < 1 || channels > MAX_CHANNELS || !decoded) return NULL;
+    dst_decoder_t *d = calloc(1, sizeof(*d));
+    if (!d) return NULL;
+    d->channels = channels;
+    d->output_size = (MAX_DSDBITS_INFRAME / 8) * channels;
+    d->decoded = decoded;
+    d->error = error;
+    d->userdata = userdata;
+    long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+    d->worker_limit = cpus > 0 ? (size_t)cpus : 1;
+    d->capacity = 2 * d->worker_limit + 2;
+    d->workers = calloc(d->worker_limit, sizeof(*d->workers));
+    d->slots = calloc(d->capacity, sizeof(*d->slots));
+    if (!d->workers || !d->slots || pthread_mutex_init(&d->mutex, NULL) != 0) goto fail;
+    if (pthread_cond_init(&d->work, NULL) != 0) goto fail_mutex;
+    if (pthread_cond_init(&d->progress, NULL) != 0) goto fail_work;
+    if (pthread_create(&d->writer, NULL, write_thread, d) == 0) return d;
+    pthread_cond_destroy(&d->progress);
+fail_work:
+    pthread_cond_destroy(&d->work);
+fail_mutex:
+    pthread_mutex_destroy(&d->mutex);
+fail:
+    free(d->slots);
+    free(d->workers);
+    free(d);
+    return NULL;
+}
+
+int dst_decoder_decode(dst_decoder_t *d, uint8_t *data, size_t size)
+{
+    if (!d || !data || size == 0 || size > MAX_DST_FRAME_BYTES) return -1;
+    pthread_mutex_lock(&d->mutex);
+    while (d->submitted - d->delivered == d->capacity)
+        pthread_cond_wait(&d->progress, &d->mutex);
+    size_t index = d->submitted % d->capacity;
+    if (!d->slots[index]) d->slots[index] = calloc(1, sizeof(frame_slot_t) + d->output_size);
+    frame_slot_t *slot = d->slots[index];
+    if (!slot) goto fail;
+    if (d->worker_count < d->worker_limit && d->submitted - d->delivered >= d->worker_count) {
+        if (start_worker(d) != 0) {
+            if (!d->worker_count) goto fail;
+            d->worker_limit = d->worker_count; /* existing workers can drain the queue */
         }
-        job->next = here;
-        *prior = job;
-        twist(dst_decoder->write_first, TO, dst_decoder->write_head->seq);
-
-        /* done with that one -- go find another job */
-    } 
-
-    /* found job with seq == -1 -- free deflate memory and return to join */
-    release(dst_decoder->decode_have);
-
-    if (DST_CloseDecoder(&D) != 0)
-    {
-        pthread_exit(0);
     }
+    memcpy(slot->input, data, size);
+    slot->input_size = size;
+    ++d->submitted;
+    pthread_cond_signal(&d->work);
+    pthread_mutex_unlock(&d->mutex);
+    return 0;
+fail:
+    pthread_mutex_unlock(&d->mutex);
+    return -1;
 }
 
-/* collect the write jobs off of the list in sequence order and write out the
-   decoded data until the last chunk is written -- also write the header and
-   trailer and combine the individual check values of the input buffers */
-static void write_thread(void *userdata)
+void dst_decoder_destroy(dst_decoder_t *d)
 {
-    long seq;                       /* next sequence number looking for */
-    job_t *job;                     /* job pulled and working on */
-    int more;                       /* true if more chunks to write */
-    dst_decoder_t *dst_decoder = (dst_decoder_t *) userdata;
-
-    /* build and write header */
-    LOG(lm_main, LOG_NOTICE, ("-- write thread running"));
-
-    /* process output of decode threads until end of input */
-    seq = 0;
-    do 
-    {
-        /* get next write job in order */
-        possess(dst_decoder->write_first);
-        wait_for(dst_decoder->write_first, TO_BE, seq);
-        job = dst_decoder->write_head;
-        dst_decoder->write_head = job->next;
-        twist(dst_decoder->write_first, TO, dst_decoder->write_head == NULL ? -1 : dst_decoder->write_head->seq);
-
-        /* report any error */
-        if (job->error != 0 && dst_decoder->frame_error_callback)
-            dst_decoder->frame_error_callback(job->seq, job->error, DST_GetErrorMessage(job->error), dst_decoder->userdata);
-
-        more = job->more;
-
-        if (more)
-        {
-            /* write the decoded data and drop the output buffer */
-            dst_decoder->frame_decoded_callback(job->out->buf, job->out->len, dst_decoder->userdata);
-            buffer_pool_drop_space(job->out);
-        }
-
-        free(job);
-
-        /* get the next buffer in sequence */
-        seq++;
-    } 
-    while (more);
-
-    /* verify no more jobs, prepare for next use */
-    possess(dst_decoder->decode_have);
-    assert(dst_decoder->decode_head == NULL && peek_lock(dst_decoder->decode_have) == 0);
-    release(dst_decoder->decode_have);
-    possess(dst_decoder->write_first);
-    assert(dst_decoder->write_head == NULL);
-    twist(dst_decoder->write_first, TO, -1);
-}
-
-static void finish_write_job(dst_decoder_t *dst_decoder)
-{
-    job_t *job;                /* job for decode, then write */
-
-    /* create a new job, use next input chunk, previous as dictionary */
-    job = malloc(sizeof(job_t));
-    if (job == NULL)
-        exit(1);
-    job->error = 0;
-    job->seq = dst_decoder->sequence;
-    job->in = 0;
-    job->out = 0;
-    job->more = 0;
-
-    ++dst_decoder->sequence;
-
-    /* start another decode thread if needed */
-    if (dst_decoder->cthreads < dst_decoder->procs) 
-    {
-        (void)launch(decode_thread, dst_decoder);
-        dst_decoder->cthreads++;
-    }
-
-    /* put job at end of decode list, let all the decoders know */
-    possess(dst_decoder->decode_have);
-    job->next = NULL;
-    *dst_decoder->decode_tail = job;
-    dst_decoder->decode_tail = &(job->next);
-    twist(dst_decoder->decode_have, BY, +1);
-
-    join(dst_decoder->writeth);
-    dst_decoder->writeth = NULL;
-}
-
-dst_decoder_t* dst_decoder_create(int channel_count, frame_decoded_callback_t frame_decoded_callback, frame_error_callback_t frame_error_callback, void *userdata)
-{
-    dst_decoder_t *dst_decoder = (dst_decoder_t*) calloc(sizeof(dst_decoder_t), 1);
-
-    if (!dst_decoder)
-        exit(1);
-
-    assert(frame_decoded_callback);
-
-    dst_decoder->channel_count = channel_count;
-    dst_decoder->userdata = userdata;
-    dst_decoder->frame_decoded_callback = frame_decoded_callback;
-    dst_decoder->frame_error_callback = frame_error_callback;
-    dst_decoder->procs = processor_count();
-
-    /* if first time or after an option change, setup the job lists */
-    setup_decoding_jobs(dst_decoder);
-
-    /* start write thread */
-    dst_decoder->writeth = launch(write_thread, dst_decoder);
-
-    return dst_decoder;
-}
-
-void dst_decoder_destroy(dst_decoder_t *dst_decoder)
-{
-    finish_write_job(dst_decoder);
-    finish_decoding_jobs(dst_decoder);
-
-    free(dst_decoder);
-}
-
-void dst_decoder_decode(dst_decoder_t *dst_decoder, uint8_t* frame_data, size_t frame_size)
-{
-    job_t *job;                /* job for decode, then write */
-
-    /* create a new job, use next input chunk */
-    job = malloc(sizeof(job_t));
-    if (job == NULL)
-        exit(1);
-    job->error = 0;
-    job->seq = dst_decoder->sequence;
-    job->in = buffer_pool_get_space(&dst_decoder->in_pool);
-    memcpy(job->in->buf, frame_data, frame_size);
-    job->in->len = frame_size;
-    job->out = NULL;
-    job->more = 1;
-
-    ++dst_decoder->sequence;
-
-    /* start another decode thread if needed */
-    if (dst_decoder->cthreads < dst_decoder->procs) 
-    {
-        (void)launch(decode_thread, dst_decoder);
-        dst_decoder->cthreads++;
-    }
-
-    /* put job at end of decode list, let all the decoders know */
-    possess(dst_decoder->decode_have);
-    job->next = NULL;
-    *dst_decoder->decode_tail = job;
-    dst_decoder->decode_tail = &(job->next);
-    twist(dst_decoder->decode_have, BY, +1);
+    if (!d) return;
+    pthread_mutex_lock(&d->mutex);
+    d->closing = 1;
+    pthread_cond_broadcast(&d->work);
+    pthread_cond_broadcast(&d->progress);
+    pthread_mutex_unlock(&d->mutex);
+    for (size_t i = 0; i < d->worker_count; ++i) pthread_join(d->workers[i], NULL);
+    pthread_join(d->writer, NULL);
+    pthread_cond_destroy(&d->progress);
+    pthread_cond_destroy(&d->work);
+    pthread_mutex_destroy(&d->mutex);
+    for (size_t i = 0; i < d->capacity; ++i) free(d->slots[i]);
+    free(d->slots);
+    free(d->workers);
+    free(d);
 }

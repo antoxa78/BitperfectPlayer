@@ -1804,8 +1804,12 @@ class PlaybackService : MediaSessionService() {
                 val port = prefs.getInt("mpd_port", 6600).coerceIn(1024, 65535)
                 val n = NotificationCompat.Builder(this, CHANNEL_LAN_CONTROL)
                     .setSmallIcon(R.drawable.ic_lan_control)
-                    .setContentTitle(if (lanKeep) "LAN control active" else "Bitperfect Player")
-                    .setContentText(if (lanKeep) "MPD :$port — control from phone app" else "USB DAC active")
+                    .setContentTitle(if (lanKeep && isMpdRunning()) "LAN control active" else "Bitperfect Player")
+                    .setContentText(when {
+                        lanKeep && isMpdRunning() -> "MPD :$port — control from phone app"
+                        dacHeld -> "USB DAC active"
+                        else -> "MPD listener offline"
+                    })
                     .setOngoing(true)
                     .setShowWhen(false)
                     .setPriority(NotificationCompat.PRIORITY_MIN)
@@ -1856,10 +1860,12 @@ class PlaybackService : MediaSessionService() {
     private fun safePositionToSave(p: Player): Long {
         val pos = p.currentPosition
         val dur = p.duration
-        return if (dur == C.TIME_UNSET || pos >= dur) 0L else pos
+        return if (p.isCurrentMediaItemLive || (dur != C.TIME_UNSET && pos >= dur) ||
+            (p.playbackState == Player.STATE_READY && !p.isCurrentMediaItemSeekable)) 0L else pos
     }
 
     private fun saveCurrentPosition() {
+        if (queueChanged) return
         mediaSession?.player?.let { p ->
             if (p.playbackState != Player.STATE_IDLE) {
                 // Index and position must be written atomically in one edit:
@@ -1868,11 +1874,9 @@ class PlaybackService : MediaSessionService() {
                 // track with the new track's index would make resume seek past
                 // the end and skip/stop instead of resuming.
                 val safePos = safePositionToSave(p)
-                getSharedPreferences(PREFS_APP, MODE_PRIVATE)
-                    .edit()
-                    .putLong("last_played_pos", safePos)
-                    .putInt("last_played_index", p.currentMediaItemIndex)
-                    .apply()
+                val prefs = getSharedPreferences(PREFS_APP, MODE_PRIVATE)
+                if (prefs.getBoolean(KEY_RESUME_PLAYBACK, false))
+                    ResumeQueue.position(prefs, p.currentMediaItemIndex, safePos, sync = false)
             }
         }
     }
@@ -1883,14 +1887,13 @@ class PlaybackService : MediaSessionService() {
      * guaranteed to be on disk before the process is killed (BUG-6).
      */
     fun saveCurrentPositionSync() {
+        ResumeQueue.flush()
         mediaSession?.player?.let { p ->
             if (p.playbackState != Player.STATE_IDLE) {
                 val safePos = safePositionToSave(p)
-                getSharedPreferences(PREFS_APP, MODE_PRIVATE)
-                    .edit()
-                    .putLong("last_played_pos", safePos)
-                    .putInt("last_played_index", p.currentMediaItemIndex)
-                    .commit()
+                val prefs = getSharedPreferences(PREFS_APP, MODE_PRIVATE)
+                if (prefs.getBoolean(KEY_RESUME_PLAYBACK, false))
+                    ResumeQueue.position(prefs, p.currentMediaItemIndex, safePos, sync = true)
             }
         }
     }
@@ -1946,7 +1949,8 @@ class PlaybackService : MediaSessionService() {
         // Capture the DAC's identity before stop()/release: the watcher below must
         // not accept another USB audio device (the TV remote's microphone) as the
         // DAC coming back.
-        val expectedDacName = findUsbAudioDevice(this)?.productName
+        val expectedDac = findUsbAudioDevice(this)
+        val expectedDacName = expectedDac?.productName
         Log.i(TAG, "prepareForProcessExit: usbAudioSink=${sink != null} " +
             "wasOwned=$wasOwned handBackInFlight=$handBackInFlight " +
             "cardsBefore=$cardsBefore expectedDac=$expectedDacName")
@@ -1989,7 +1993,7 @@ class PlaybackService : MediaSessionService() {
                 Log.i(TAG, "prepareForProcessExit: nothing to release, but DAC is missing " +
                     "from Android's output list — rebinding host controller before exit")
                 Thread({
-                    ensureDacAvailableForExit(expectedDacName)
+                    ensureDacAvailableForExit(expectedDac)
                     onReleased()
                 }, "exitDacRebind").start()
                 return
@@ -2023,7 +2027,7 @@ class PlaybackService : MediaSessionService() {
                 } else {
                     Log.w(TAG, "prepareForProcessExit: rebind NOT verified — the USB DAC is not " +
                         "available to the system; other apps may need a replug")
-                    rebound = ensureDacAvailableForExit(expectedDacName)
+                    rebound = ensureDacAvailableForExit(expectedDac)
                 }
                 Log.i(TAG, "prepareForProcessExit: wait finished after " +
                     "${SystemClock.uptimeMillis() - startedAt}ms, rebindVerified=$rebound — exiting now")
@@ -2047,7 +2051,7 @@ class PlaybackService : MediaSessionService() {
                 // that alone does not put the DAC back into AudioPolicy. Verify the
                 // policy and use the same opt-in host rebind as the owned path;
                 // otherwise Exit after an earlier pause leaves every other app silent.
-                ensureDacAvailableForExit(expectedDacName)
+                ensureDacAvailableForExit(expectedDac)
                 Log.i(TAG, "prepareForProcessExit: exiting now")
             }
             onReleased()
@@ -2083,7 +2087,9 @@ class PlaybackService : MediaSessionService() {
      *
      * @return true when the DAC is available (or no DAC identity was known).
      */
-    private fun ensureDacAvailableForExit(expectedDacName: String?): Boolean {
+    private fun ensureDacAvailableForExit(device: UsbDevice?): Boolean {
+        if (device == null) return true
+        val expectedDacName = device.productName
         if (expectedDacName.isNullOrBlank()) return true
         if (usbDacAvailableToSystem(expectedDacName)) {
             Log.i(TAG, "prepareForProcessExit: DAC '$expectedDacName' already available to Android")
@@ -2100,7 +2106,7 @@ class PlaybackService : MediaSessionService() {
         // the process exit.
         UsbDacRecovery.markUiSuppressed(this)
         val forced = runCatching {
-            UsbAudioDevice.getInstance(this).forceHostControllerRebind(expectedDacName)
+            UsbAudioDevice.getInstance(this).forceHostControllerRebind(device)
         }.getOrElse { e ->
             Log.w(TAG, "prepareForProcessExit: host rebind threw: ${e.message}")
             false
@@ -2602,7 +2608,11 @@ class PlaybackService : MediaSessionService() {
      * second and then stops" report surfaced as a STATE_IDLE with no matching log
      * line from any stop() call site in this service, so record which one it was.
      */
+    private var reconnectGeneration = 0L
+    private var queueChanged = false
+
     private fun stopPlayer(caller: String) {
+        reconnectGeneration++
         Log.i(TAG, "stopPlayer from $caller")
         try { mediaSession?.player?.stop() } catch (e: Exception) { Log.w(TAG, "stopPlayer failed", e) }
     }
@@ -2612,9 +2622,24 @@ class PlaybackService : MediaSessionService() {
         private var lastLoggedState = Player.STATE_IDLE
 
         override fun onEvents(player: Player, events: Player.Events) {
+            if (queueChanged || events.contains(Player.EVENT_MEDIA_ITEM_TRANSITION)) {
+                queueChanged = false
+                val prefs = getSharedPreferences(PREFS_APP, MODE_PRIVATE)
+                if (mediaSession?.player === player && prefs.getBoolean(KEY_RESUME_PLAYBACK, false)) {
+                    ResumeQueue.save(prefs, player, safePositionToSave(player)) {
+                        mainHandler.post { FolderGrants.reconcile(this@PlaybackService, mediaSession?.player) }
+                    }
+                } else if (mediaSession?.player === player) {
+                    FolderGrants.reconcile(this@PlaybackService, player)
+                }
+            }
             // Media3 promotes/demotes its own media notification as playback
             // starts/stops — keep our LAN keep-foreground in sync.
             updateLanForeground()
+        }
+
+        override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) {
+            if (reason == Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED) queueChanged = true
         }
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -2636,11 +2661,15 @@ class PlaybackService : MediaSessionService() {
             val isStream = player.currentMediaItem?.mediaId
                 ?.let { it.startsWith("http://") || it.startsWith("https://") } == true
 
-            if (autoReconnect && isStream && retryCount < MAX_RETRIES) {
+            if (autoReconnect && isStream && player.playWhenReady && retryCount < MAX_RETRIES) {
                 retryCount++
                 Log.i(TAG, "Reconnect $retryCount/$MAX_RETRIES")
+                val generation = ++reconnectGeneration
+                val id = player.currentMediaItem?.mediaId
                 mainHandler.postDelayed({
-                    if (player.playbackState == Player.STATE_IDLE) { player.prepare(); player.play() }
+                    if (generation == reconnectGeneration && mediaSession?.player === player &&
+                        player.currentMediaItem?.mediaId == id && player.playWhenReady &&
+                        player.playbackState == Player.STATE_IDLE) player.prepare()
                 }, RECONNECT_DELAY_MS)
                 return
             }
@@ -2649,6 +2678,8 @@ class PlaybackService : MediaSessionService() {
         }
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            queueChanged = true
+            reconnectGeneration++
             retryCount = 0
             saveLastPlayed(mediaItem)
             resetIcyInfo(mediaItem?.mediaId)
@@ -2674,6 +2705,7 @@ class PlaybackService : MediaSessionService() {
         }
 
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            if (!playWhenReady) reconnectGeneration++
             if (playWhenReady) {
                 // A resume cancels a debounced pause/idle hand-back: the DAC is
                 // wanted again, so tearing the USB stream down now would only
@@ -2923,15 +2955,8 @@ class PlaybackService : MediaSessionService() {
                     val resume = try {
                         val settings = getSharedPreferences(PREFS_APP, MODE_PRIVATE)
                         if (!settings.getBoolean(KEY_RESUME_PLAYBACK, false)) null
-                        else settings.getString("last_played_queue", null)?.let { queueJson ->
-                            val items = rebuildSavedQueueItems(JSONArray(queueJson))
-                            if (items.isEmpty()) null
-                            else {
-                                val index = settings.getInt("last_played_index", 0).coerceIn(0, items.lastIndex)
-                                val pos = settings.getLong("last_played_pos", 0)
-                                val restorePos = if (items[index].mediaId.startsWith("http://") || items[index].mediaId.startsWith("https://")) 0L else pos
-                                MediaSession.MediaItemsWithStartPosition(items, index, restorePos)
-                            }
+                        else ResumeQueue.load(settings)?.let { saved ->
+                            MediaSession.MediaItemsWithStartPosition(saved.items, saved.index, saved.position)
                         }
                     } catch (e: Exception) {
                         Log.w(TAG, "Playback resumption failed: ${e.message}")
@@ -2995,6 +3020,7 @@ class PlaybackService : MediaSessionService() {
                     // playback behind the app's back (the usbdevfs session used to be
                     // killed by an injected KEYCODE_MEDIA_STOP — see onMediaButtonEvent).
                     Log.d(TAG, "Player command ${commandName(playerCommand)} from ${describeController(controller)}")
+                    if (playerCommand == Player.COMMAND_STOP) reconnectGeneration++
                     return super.onPlayerCommandRequest(mediaSession, controller, playerCommand)
                 }
             })
@@ -3047,7 +3073,8 @@ class PlaybackService : MediaSessionService() {
         mainHandler.post(lanFgWatchdog)
     }
 
-    fun isMpdRunning(): Boolean = mpdServer != null
+    fun isMpdRunning(): Boolean = (mpdServer?.getPort() ?: 0) != 0
+    fun mpdBindFailed(): Boolean = mpdServer?.bindFailed == true
     fun getClientCount(): Int = mpdServer?.getClientCount() ?: 0
 
     /** Stops playback but keeps the service (and MPD server) alive for LAN control. */
@@ -3064,7 +3091,7 @@ class PlaybackService : MediaSessionService() {
         }
     }
 
-    fun updateMpdServer() {
+    fun updateMpdServer(forceRestart: Boolean = false) {
         val prefs = getSharedPreferences(PREFS_APP, MODE_PRIVATE)
         val enabled = prefs.getBoolean("mpd_enabled", true)
         val port = prefs.getInt("mpd_port", 6600).coerceIn(1024, 65535)
@@ -3073,11 +3100,11 @@ class PlaybackService : MediaSessionService() {
                 // Ensure the service is in the started state so it survives
                 // activity unbind / task removal while LAN control is enabled.
                 try { startService(Intent(this, PlaybackService::class.java)) } catch (_: Exception) {}
-                val curPort = mpdServer?.getPort()
+                val curPort = mpdServer?.requestedPort
                 if (mpdServer == null) {
                     mpdServer = MpdServer(this).also { it.start() }
                     Log.i(TAG, "MPD server started on $port (LAN control enabled)")
-                } else if (curPort != null && curPort != port) {
+                } else if (forceRestart || curPort != port) {
                     mpdServer?.stop()
                     mpdServer = MpdServer(this).also { it.start() }
                     Log.i(TAG, "MPD server restarted on $port (port changed)")
@@ -3151,7 +3178,7 @@ class PlaybackService : MediaSessionService() {
             (getSystemService(Context.AUDIO_SERVICE) as? AudioManager)
                 ?.unregisterAudioDeviceCallback(usbDeviceCallback)
         } catch (_: Exception) {}
-        mediaSession?.run { player.release(); release() }
+        mediaSession?.run { player.removeListener(playerListener); player.release(); release() }
         releasePlaybackWakeLock()
         playbackWakeLock = null
         // The pending grace-period restore was dropped with the handler queue
@@ -3173,42 +3200,14 @@ class PlaybackService : MediaSessionService() {
         val artist = mediaItem.mediaMetadata.artist?.toString() ?: ""
         val settings = getSharedPreferences(PREFS_APP, MODE_PRIVATE)
 
-        if (settings.getBoolean(KEY_RESUME_PLAYBACK, false)) {
-            val player = mediaSession?.player
-            val queue  = JSONArray()
-            player?.let {
-                for (i in 0 until it.mediaItemCount) {
-                    val item = it.getMediaItemAt(i)
-                    queue.put(JSONObject().apply {
-                        val localConfig = item.localConfiguration
-                        val clipping = item.clippingConfiguration
-                        put("mediaId", item.mediaId)
-                        put("uri", localConfig?.uri?.toString() ?: item.mediaId)
-                        put("title",   item.mediaMetadata.title?.toString()  ?: "")
-                        put("artist",  item.mediaMetadata.artist?.toString() ?: "")
-                        put("start", clipping.startPositionMs)
-                        put("end", clipping.endPositionMs)
-                    })
-                }
-            }
-            settings.edit()
-                .putString("last_played_uri",    uri)
-                .putString("last_played_title",  title)
-                .putString("last_played_artist", artist)
-                .putInt(   "last_played_index",  player?.currentMediaItemIndex ?: 0)
-                .putLong(  "last_played_pos",    player?.let { safePositionToSave(it) } ?: 0L)
-                .putString("last_played_queue",  queue.toString())
-                .apply()
-        }
-
         if (settings.getBoolean(KEY_RECENT_FILES, true)) {
             try {
                 val arr  = JSONArray(settings.getString("recent_list", "[]"))
                 val newArr = JSONArray()
-                newArr.put(JSONObject().apply { put("uri", uri); put("title", title); put("artist", artist) })
+                newArr.put(JSONObject().apply { PrivateCredentials.putPath(this, "uri", uri); put("title", title); put("artist", artist) })
                 for (i in 0 until arr.length()) {
                     if (newArr.length() >= RECENT_LIST_MAX) break
-                    if (arr.getJSONObject(i).getString("uri") != uri) newArr.put(arr.getJSONObject(i))
+                    if (PrivateCredentials.path(arr.getJSONObject(i), "uri") != uri) newArr.put(arr.getJSONObject(i))
                 }
                 settings.edit().putString("recent_list", newArr.toString()).apply()
             } catch (e: Exception) { e.printStackTrace() }
@@ -3226,14 +3225,8 @@ class PlaybackService : MediaSessionService() {
             if (!settings.getBoolean(KEY_RESUME_PLAYBACK, false)) return
             val player = mediaSession?.player ?: return
             if (player.mediaItemCount > 0) return
-            val queueJson = settings.getString("last_played_queue", null) ?: return
-            val items = rebuildSavedQueueItems(JSONArray(queueJson))
-            if (items.isEmpty()) return
-            val index = settings.getInt("last_played_index", 0).coerceIn(0, items.lastIndex)
-            val pos = settings.getLong("last_played_pos", 0)
-            // Radio streams never have a meaningful position (BUG-19): restart at 0.
-            val restorePos = if (items[index].mediaId.startsWith("http://") || items[index].mediaId.startsWith("https://")) 0L else pos
-            player.setMediaItems(items, index, restorePos)
+            val (items, index, pos) = ResumeQueue.load(settings) ?: return
+            player.setMediaItems(items, index, pos)
             // Prepare only when playback is actually wanted. prepare() with
             // playWhenReady=false still attaches an AudioTrack to the USB DAC
             // (direct-only HAL on Android 11), pinning its rate and blocking
@@ -3246,39 +3239,6 @@ class PlaybackService : MediaSessionService() {
         } catch (e: Exception) {
             Log.w(TAG, "Queue restore failed: ${e.message}")
         }
-    }
-
-    /** Rebuilds [MediaItem]s from the persisted "last_played_queue" JSON array. */
-    private fun rebuildSavedQueueItems(queueArray: JSONArray): List<MediaItem> {
-        val items = mutableListOf<MediaItem>()
-        for (i in 0 until queueArray.length()) {
-            val entry = queueArray.optJSONObject(i)
-            if (entry == null) continue
-            val mId = entry.optString("mediaId", "")
-            val uri = entry.optString("uri", mId)
-            val title = entry.optString("title", "")
-            val artist = entry.optString("artist", "")
-            val start = entry.optLong("start", 0)
-            val end = entry.optLong("end", C.TIME_UNSET)
-            if (uri.isEmpty()) continue
-            val fallbackTitle = uri.substringAfterLast('/').substringBeforeLast('.').ifBlank { mId }
-            val meta = MediaMetadata.Builder().setTitle(title.ifBlank { fallbackTitle })
-            if (artist.isNotBlank()) meta.setArtist(artist)
-            val b = MediaItem.Builder()
-                .setMediaId(mId)
-                .setUri(uri.toUri())
-                // Keep the MIME type: an item restored without it falls back to the
-                // default extractors, which cannot handle DSD/WavPack.
-                .setMimeType(PlaylistParser.mimeTypeFor(uri))
-                .setMediaMetadata(meta.build())
-            if (start > 0 || end != C.TIME_UNSET) {
-                val clip = MediaItem.ClippingConfiguration.Builder().setStartPositionMs(start)
-                if (end != C.TIME_UNSET) clip.setEndPositionMs(end)
-                b.setClippingConfiguration(clip.build())
-            }
-            items.add(b.build())
-        }
-        return items
     }
 
     /** Merges a piece of ICY info into the current holder (if it belongs to the active item). */

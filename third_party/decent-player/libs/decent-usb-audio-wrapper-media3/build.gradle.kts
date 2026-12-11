@@ -16,10 +16,12 @@ android {
     }
 
     kotlin { jvmToolchain(21) }
+    testOptions { unitTests.isReturnDefaultValues = true }
 }
 
 dependencies {
     api(project(":decent-usb-audio-driver"))
+    testImplementation(libs.junit)
     implementation("androidx.core:core-ktx:1.18.0")
     implementation("androidx.media3:media3-exoplayer:1.5.1")
     implementation("androidx.media3:media3-common:1.5.1")

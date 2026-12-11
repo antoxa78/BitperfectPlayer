@@ -68,6 +68,10 @@ interface DsdByteSource {
 }
 
 object DsdParser {
+    // DSF specifies 4096 bytes per channel. Allow larger nonstandard blocks,
+    // but bound a whole read (and hence its interleaved, DoP and PCM buffers).
+    private const val MAX_DSF_GROUP_BYTES = 128 * 1024
+
     /** True if [head] (at least 16 bytes of the file start) looks like DSF or DFF. */
     fun sniff(head: ByteArray): Boolean {
         if (head.size < 16) return false
@@ -106,28 +110,36 @@ object DsdParser {
         val bitsPerSample = le32(fmt, 20)
         val sampleCount = le64(fmt, 24)
         val blockSize = le32(fmt, 32)
-        src.skipFully(fmtSize - 52)
         if (formatId != 0) throw DsdFormatException("DSF: unsupported format id $formatId")
         if (bitsPerSample != 1 && bitsPerSample != 8) {
             throw DsdFormatException("DSF: unsupported bits per sample $bitsPerSample")
         }
-        if (blockSize <= 0 || blockSize % 2 != 0) throw DsdFormatException("DSF: bad block size $blockSize")
+        if (channels !in 1..2) throw DsdFormatException("DSF: unsupported channel count $channels")
+        val groupBytes = blockSize.toLong() * channels
+        if (blockSize % 2 != 0 || groupBytes !in 1L..MAX_DSF_GROUP_BYTES.toLong()) {
+            throw DsdFormatException("DSF: unsupported block size $blockSize for $channels channels")
+        }
+        if (sampleCount <= 0) throw DsdFormatException("DSF: invalid sample count $sampleCount")
+        src.skipFully(fmtSize - 52)
 
         // Skip any chunk that isn't "data" (none are defined, but be lenient).
         while (true) {
             val head = read(src, 12)
             val size = le64(head, 4)
+            if (size < 12) throw DsdFormatException("DSF: bad chunk size $size")
             if (id(head, 0) == "data") {
                 val dataStart = src.position
                 val dataBytes = size - 12
-                val perChannelCapacity = dataBytes / channels.coerceAtLeast(1)
-                val valid = minOf((sampleCount + 7) / 8, perChannelCapacity)
+                val valid = (sampleCount - 1) / 8 + 1
+                // Even the last partial group is read as padded channel blocks.
+                if ((valid - 1) / blockSize + 1 > dataBytes / groupBytes) {
+                    throw DsdFormatException("DSF: data chunk too small for declared samples")
+                }
                 return validate(
                     DsdStreamInfo(DsdContainer.DSF, channels, rate, dataStart, valid, blockSize,
                         lsbFirst = bitsPerSample == 1)
                 )
             }
-            if (size < 12) throw DsdFormatException("DSF: bad chunk size $size")
             src.skipFully(size - 12)
         }
     }

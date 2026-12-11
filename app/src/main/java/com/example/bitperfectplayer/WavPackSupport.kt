@@ -2,10 +2,10 @@ package com.example.bitperfectplayer
 
 import android.content.Context
 import android.net.Uri
-import android.util.Log
 import androidx.core.net.toUri
 import jcifs.smb.SmbFile
 import java.io.File
+import java.io.IOException
 
 /**
  * WavPack-specific plumbing: turning a media URI into a seekable source for
@@ -18,39 +18,41 @@ import java.io.File
  */
 object WavPackSupport {
 
-    private const val TAG = "WavPackSupport"
+    fun canOpen(uri: String, context: Context?): Boolean = when (Uri.parse(uri).scheme?.lowercase()) {
+        null, "file", "smb" -> true
+        "content" -> context != null
+        else -> false
+    }
 
-    /**
-     * Opens [uri] for reading, or returns null when it cannot be opened. Runs on the
-     * caller's thread: SMB handles are opened lazily by the backend, so this is safe to
-     * call while building the media source on the main thread.
-     */
-    fun openAccess(uri: String, context: Context?): SacdRandomAccess? = try {
+    /** Called on the loader thread; open failures are reported through its normal retry policy. */
+    fun openAccess(uri: String, context: Context?): SacdRandomAccess = try {
         when {
             uri.startsWith("smb://", ignoreCase = true) ->
                 SmbSacdRandomAccess(SmbFile(uri, SmbContext.getContextForUri(uri)))
 
-            uri.startsWith("content://") -> openContent(uri, context)
+            uri.startsWith("content://", ignoreCase = true) -> openContent(uri, context)
 
             else -> {
-                val path = if (uri.startsWith("file://")) {
-                    uri.toUri().path ?: uri.removePrefix("file://")
+                val path = if (uri.startsWith("file:", ignoreCase = true)) {
+                    uri.toUri().path ?: throw IOException("Missing WavPack file path")
                 } else {
                     uri
                 }
-                val f = File(path)
-                if (f.isFile) LocalSacdRandomAccess(f) else null
+                LocalSacdRandomAccess(File(path))
             }
         }
     } catch (e: Exception) {
-        Log.w(TAG, "openAccess($uri) failed", e)
-        null
+        throw IOException("Cannot open WavPack source ${SmbUris.publicPath(uri)}: ${e.javaClass.simpleName}")
     }
 
-    private fun openContent(uri: String, context: Context?): SacdRandomAccess? {
-        val ctx = context ?: return null
-        val afd = ctx.contentResolver.openAssetFileDescriptor(Uri.parse(uri), "r") ?: return null
-        // Some providers report an unknown length; the stream treats <0 as "until EOF".
-        return ContentResolverRandomAccess(afd)
+    private fun openContent(uri: String, context: Context?): SacdRandomAccess {
+        val afd = context?.contentResolver?.openAssetFileDescriptor(Uri.parse(uri), "r")
+            ?: throw IOException("No asset descriptor")
+        try {
+            return ContentResolverRandomAccess(afd)
+        } catch (t: Throwable) {
+            afd.close()
+            throw t
+        }
     }
 }

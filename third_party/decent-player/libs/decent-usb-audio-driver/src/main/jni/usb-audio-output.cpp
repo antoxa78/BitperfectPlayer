@@ -351,7 +351,7 @@ static void handleFeedbackCompletion(UsbAudioContext *ctx) {
     }
 
     // Resubmit for continuous tracking
-    submitFeedbackUrb(ctx);
+    if (ctx->running.load()) submitFeedbackUrb(ctx);
 }
 
 // ── ISO URB submission / reap ───────────────────────────────────────
@@ -390,6 +390,7 @@ static int submitRingUrb(UsbAudioContext *ctx, const int *pktSizes, int numPacke
 
     ctx->submitIdx = (ctx->submitIdx + 1) % USB_AUDIO_NUM_URBS;
     ctx->urbsInFlight++;
+    ctx->framesWritten.fetch_add(totalBytes / ctx->bytesPerFrame, std::memory_order_relaxed);
     return 0;
 }
 
@@ -430,6 +431,7 @@ static int reapOldestUrb(UsbAudioContext *ctx, int timeoutMs) {
     clock_gettime(CLOCK_MONOTONIC, &start);
 
     for (;;) {
+        if (elapsedMsSince(&start) >= timeoutMs) return -2;
         struct usbdevfs_urb *c = nullptr;
         int ret = ioctl(ctx->fd, USBDEVFS_REAPURBNDELAY, &c);
         if (ret == 0 && c != nullptr) {
@@ -447,6 +449,10 @@ static int reapOldestUrb(UsbAudioContext *ctx, int timeoutMs) {
             // Audio URB reaped successfully
             ctx->reapIdx = (ctx->reapIdx + 1) % USB_AUDIO_NUM_URBS;
             ctx->urbsInFlight--;
+            if (c->status || c->error_count) return -1;
+            for (int i = 0; i < c->number_of_packets; ++i) {
+                if (c->iso_frame_desc[i].status) return -1;
+            }
             return 0;
         }
         if (ret < 0 && errno != EAGAIN) {
@@ -496,8 +502,13 @@ static int drainAllUrbs(UsbAudioContext *ctx, bool discardPending = true) {
         ioctl(ctx->fd, USBDEVFS_DISCARDURB, ctx->feedbackUrb);
         struct usbdevfs_urb *c = nullptr;
         for (int i = 0; i < 50; i++) {
-            if (ioctl(ctx->fd, USBDEVFS_REAPURBNDELAY, &c) == 0 && c == ctx->feedbackUrb) {
-                break;
+            if (ioctl(ctx->fd, USBDEVFS_REAPURBNDELAY, &c) == 0) {
+                if (c == ctx->feedbackUrb) break;
+                if (ctx->urbsInFlight > 0 && isRingUrb(ctx, c)) {
+                    ctx->reapIdx = (ctx->reapIdx + 1) % USB_AUDIO_NUM_URBS;
+                    --ctx->urbsInFlight;
+                    ++drained;
+                }
             }
             usleep(100);
         }
@@ -579,8 +590,23 @@ static int drainAllUrbs(UsbAudioContext *ctx, bool discardPending = true) {
 
 // ── JNI entry points ────────────────────────────────────────────────
 
-// Forward declaration (defined after integer padding functions, non-static for native-audio-engine)
-void submitPcmToUrbs(UsbAudioContext *ctx, const uint8_t *pcmData, int totalBytes);
+static bool failWrite(UsbAudioContext *ctx) {
+    ctx->writeFailed.store(true);
+    ctx->running.store(false);
+    return false;
+}
+
+// A full ring holds about 80 ms. Keep one deadline for the entire drain;
+// feedback completions and individual slow URBs must not extend it.
+static bool waitForAudioRing(UsbAudioContext *ctx) {
+    struct timespec start;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    while (ctx->urbsInFlight > 0 && ctx->running.load()) {
+        long remaining = 500 - elapsedMsSince(&start);
+        if (remaining <= 0 || reapOldestUrb(ctx, (int)remaining) != 0) return failWrite(ctx);
+    }
+    return ctx->urbsInFlight == 0;
+}
 
 extern "C" {
 
@@ -616,6 +642,7 @@ Java_com_decent_usbaudio_UsbAudioStream_nativeUsbAudioCreate(
     ctx->running.store(false);
     ctx->transferBuffer = nullptr;
     ctx->transferBufferCapacity = 0;
+    ctx->writeFailed.store(false);
     ctx->framesWritten = 0;
     ctx->interfaceClaimed = true;
     ctx->submitIdx = 0;
@@ -759,6 +786,10 @@ Java_com_decent_usbaudio_UsbAudioStream_nativeUsbAudioWrite(
 
     jint totalSamples = env->GetArrayLength(pcm);
     if (totalSamples <= 0) return;
+    if (totalSamples % ctx->channelCount != 0 || totalSamples > INT_MAX / ctx->bytesPerSample) {
+        failWrite(ctx);
+        return;
+    }
     int totalFrames = totalSamples / ctx->channelCount;
     int totalBytes = totalSamples * ctx->bytesPerSample;
 
@@ -767,22 +798,28 @@ Java_com_decent_usbaudio_UsbAudioStream_nativeUsbAudioWrite(
         free(ctx->transferBuffer);
         ctx->transferBuffer = (uint8_t *)malloc(totalBytes);
         ctx->transferBufferCapacity = ctx->transferBuffer ? totalBytes : 0;
-        if (!ctx->transferBuffer) { LOGE("Write: OOM"); return; }
+        if (!ctx->transferBuffer) { LOGE("Write: OOM"); failWrite(ctx); return; }
     }
 
     struct timespec writeStart, writeEnd;
     clock_gettime(CLOCK_MONOTONIC, &writeStart);
-    static long writeCallCount = 0;
+    static thread_local long writeCallCount = 0;
     writeCallCount++;
 
     // Convert float PCM to target bit depth
     jfloat *f = env->GetFloatArrayElements(pcm, nullptr);
-    if (!f) return;
+    if (!f) {
+        // GetArrayElements can leave OutOfMemoryError pending. Surface this on
+        // the renderer through the same write error as native allocation failure.
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        failWrite(ctx);
+        return;
+    }
     switch (ctx->bitDepth) {
         case 16: convertFloatToInt16(ctx, f, ctx->transferBuffer, totalSamples); break;
         case 24: convertFloatToInt24(ctx, f, ctx->transferBuffer, totalSamples); break;
         case 32: convertFloatToInt32(ctx, f, ctx->transferBuffer, totalSamples); break;
-        default: env->ReleaseFloatArrayElements(pcm, f, JNI_ABORT); return;
+        default: env->ReleaseFloatArrayElements(pcm, f, JNI_ABORT); failWrite(ctx); return;
     }
     env->ReleaseFloatArrayElements(pcm, f, JNI_ABORT);
 
@@ -811,9 +848,7 @@ Java_com_decent_usbaudio_UsbAudioStream_nativeUsbAudioWrite(
     }
 
     // Submit converted PCM to USB pipeline (shared with raw path)
-    submitPcmToUrbs(ctx, ctx->transferBuffer, totalBytes);
-
-    ctx->framesWritten += totalFrames;
+    if (!submitPcmToUrbs(ctx, ctx->transferBuffer, totalBytes)) return;
 
     clock_gettime(CLOCK_MONOTONIC, &writeEnd);
     long writeUs = (writeEnd.tv_sec - writeStart.tv_sec) * 1000000L +
@@ -844,19 +879,12 @@ Java_com_decent_usbaudio_UsbAudioStream_nativeUsbAudioStop(
     auto *ctx = reinterpret_cast<UsbAudioContext *>(h);
     if (!ctx) return;
     ctx->running.store(false);
-    LOGI("Stop: %lld frames, %d URBs in flight",
-         (long long)ctx->framesWritten, ctx->urbsInFlight);
+    LOGI("Stop: %lld submitted frames", (long long)ctx->framesWritten.load());
 }
 
 JNIEXPORT void JNICALL
-Java_com_decent_usbaudio_UsbAudioStream_nativeFlush(
-        JNIEnv *, jobject, jlong h) {
-    auto *ctx = reinterpret_cast<UsbAudioContext *>(h);
-    if (!ctx) return;
-    ctx->frameAccumulator = 0.0;
-    ctx->residualBytes = 0;
-    ctx->framesWritten = 0;
-    LOGI("Flush: frameAccumulator, residual, and framesWritten reset");
+Java_com_decent_usbaudio_UsbAudioStream_nativeFlush(JNIEnv *, jobject, jlong h) {
+    if (h) flushUsbAudio(reinterpret_cast<UsbAudioContext *>(h));
 }
 
 JNIEXPORT jint JNICALL
@@ -1041,123 +1069,93 @@ bool convertIntPcmDepth(const uint8_t *src, int inBits, uint8_t *dst, int outBit
  * Submit PCM data (already in the target bit depth) to the USB pipeline.
  * Used by both nativeUsbAudioWrite (float path) and nativeUsbAudioWriteRaw.
  */
-void submitPcmToUrbs(UsbAudioContext *ctx, const uint8_t *pcmData, int totalBytes) {
-    // Prepend any residual bytes from the previous call to avoid
-    // micro-discontinuities (pops) at buffer boundaries.
-    const uint8_t *data = pcmData;
-    int dataLen = totalBytes;
+static bool submitPackets(UsbAudioContext *ctx, const uint8_t *data, int bytes, bool final) {
+    if (bytes % ctx->bytesPerFrame != 0) return failWrite(ctx);
+    while (bytes > 0 && ctx->running.load()) {
+        int packets[USB_AUDIO_PACKETS_PER_URB];
+        int count = 0, used = 0;
+        // Commit the fractional phase only when this layout is actually submitted.
+        double phase = ctx->frameAccumulator;
+        while (count < USB_AUDIO_PACKETS_PER_URB && used < bytes) {
+            phase += ctx->calibratedFpmf;
+            int frames = (int)phase;
+            phase -= frames;
+            int packet = frames * ctx->bytesPerFrame;
+            if (packet > bytes - used) {
+                if (!final) break;
+                packet = bytes - used;
+            }
+            packets[count++] = packet;
+            used += packet;
+        }
+        if (!final && count < USB_AUDIO_PACKETS_PER_URB) {
+            if (bytes > (int)sizeof(ctx->residualBuffer)) return failWrite(ctx);
+            memcpy(ctx->residualBuffer, data, bytes);
+            ctx->residualBytes = bytes;
+            return true;
+        }
+        if (used <= 0 || used > USB_AUDIO_URB_BUFFER_SIZE) return failWrite(ctx);
+        if (ctx->urbsInFlight >= USB_AUDIO_NUM_URBS && reapOldestUrb(ctx, 200) != 0) {
+            LOGE("USB audio completion failed or timed out");
+            return failWrite(ctx);
+        }
+        memcpy(ctx->ring[ctx->submitIdx].buffer, data, used);
+        if (submitRingUrb(ctx, packets, count, used) < 0) return failWrite(ctx);
+        ctx->frameAccumulator = phase;
+        bytes -= used;
+        data += used;
+    }
+    return bytes == 0;
+}
 
-    if (ctx->residualBytes > 0 && totalBytes > 0) {
-        int need = ctx->residualBytes + totalBytes;
+bool submitPcmToUrbs(UsbAudioContext *ctx, const uint8_t *data, int bytes) {
+    if (!ctx->running.load()) return false;
+    if (ctx->residualBytes) {
+        if (bytes > INT_MAX - ctx->residualBytes) return failWrite(ctx);
+        int need = ctx->residualBytes + bytes;
         if (need > ctx->mergeCapacity) {
-            // Grows only for the first buffers / a larger buffer size, then is
-            // reused: no allocation on the audio thread in the steady state.
-            uint8_t *nb = (uint8_t *)realloc(ctx->mergeBuffer, need);
-            if (nb) { ctx->mergeBuffer = nb; ctx->mergeCapacity = need; }
+            auto *buf = (uint8_t *)realloc(ctx->mergeBuffer, need);
+            if (!buf) return failWrite(ctx);
+            ctx->mergeBuffer = buf;
+            ctx->mergeCapacity = need;
         }
-        if (ctx->mergeBuffer && ctx->mergeCapacity >= need) {
-            memcpy(ctx->mergeBuffer, ctx->residualBuffer, ctx->residualBytes);
-            memcpy(ctx->mergeBuffer + ctx->residualBytes, pcmData, totalBytes);
-            data = ctx->mergeBuffer;
-            dataLen = need;
-        } else {
-            // OOM: the residual (whole frames) is lost; never read past pcmData.
-            LOGE("submitPcmToUrbs: OOM merging %d residual bytes", ctx->residualBytes);
-        }
+        memcpy(ctx->mergeBuffer, ctx->residualBuffer, ctx->residualBytes);
+        memcpy(ctx->mergeBuffer + ctx->residualBytes, data, bytes);
+        data = ctx->mergeBuffer;
+        bytes = need;
         ctx->residualBytes = 0;
     }
+    return submitPackets(ctx, data, bytes, false);
+}
 
-    int offset = 0;
-    // Use calibrated fpmf from DAC's async feedback endpoint (read at start).
-    // This matches the DAC's actual hardware clock instead of the nominal rate.
-    double fpmf = ctx->calibratedFpmf;
+bool finishUsbAudio(UsbAudioContext *ctx) {
+    if (!ctx->running.load()) return false;
+    if (!submitPackets(ctx, ctx->residualBuffer, ctx->residualBytes, true)) return false;
+    ctx->residualBytes = 0;
+    return waitForAudioRing(ctx);
+}
 
-    while (offset < dataLen && ctx->running.load()) {
-        int pktSizes[USB_AUDIO_PACKETS_PER_URB];
-        int numPackets = 0;
-        int urbBytes = 0;
-
-        for (int p = 0; p < USB_AUDIO_PACKETS_PER_URB; p++) {
-            int remaining = dataLen - offset - urbBytes;
-            if (remaining <= 0) break;
-
-            ctx->frameAccumulator += fpmf;
-            int frames = (int)ctx->frameAccumulator;
-            ctx->frameAccumulator -= frames;
-            int b = frames * ctx->bytesPerFrame;
-
-            if (b > remaining) {
-                // Not enough data for a full packet — don't truncate.
-                // Save remaining data for next call to avoid short ISO packets
-                // that create silence microframes in the xHCI schedule.
-                break;
-            }
-
-            pktSizes[p] = b;
-            urbBytes += b;
-            numPackets++;
-        }
-        if (numPackets <= 0 || urbBytes <= 0) break;
-
-        // Never submit short URBs (< full packet count). Short URBs create
-        // empty ISO microframes in the xHCI schedule — the DAC receives
-        // silence for those microframes → audible click/pop.
-        // Instead, save leftover data for the next write() call.
-        if (numPackets < USB_AUDIO_PACKETS_PER_URB) {
-            int leftover = dataLen - offset;
-            if (leftover > 0 && leftover < (int)sizeof(ctx->residualBuffer)) {
-                memcpy(ctx->residualBuffer, data + offset, leftover);
-                ctx->residualBytes = leftover;
-            }
-            break;
-        }
-
-        if (ctx->urbsInFlight >= USB_AUDIO_NUM_URBS) {
-            int result = reapOldestUrb(ctx, 200);
-            if (result == -2) {
-                LOGE("submitPcmToUrbs: reap timeout, inflight=%d", ctx->urbsInFlight);
-                drainAllUrbs(ctx);
-                ctx->running.store(false);
-                return;
-            } else if (result < 0) {
-                ctx->running.store(false);
-                return;
-            }
-        }
-
-        // Last line of defence (create-time check above should make this
-        // unreachable, but the rate can also be changed after creation via
-        // nativeUsbAudioSetSampleRate): never write past the slot buffer.
-        if (urbBytes > USB_AUDIO_URB_BUFFER_SIZE) {
-            LOGE("submitPcmToUrbs: URB of %d bytes exceeds slot buffer %d — stopping stream",
-                 urbBytes, USB_AUDIO_URB_BUFFER_SIZE);
-            ctx->running.store(false);
-            return;
-        }
-
-        UrbSlot *slot = &ctx->ring[ctx->submitIdx];
-        memcpy(slot->buffer, data + offset, urbBytes);
-
-        if (submitRingUrb(ctx, pktSizes, numPackets, urbBytes) < 0) {
-            LOGE("submitPcmToUrbs: submit failed, stopping stream");
-            ctx->running.store(false);
-            return;
-        }
-        offset += urbBytes;
-    }
-
-    // Save any leftover bytes for the next call.
-    // This catches sub-frame leftovers (the short-URB case is handled above).
-    int leftover = dataLen - offset;
-    if (leftover > 0 && leftover < (int)sizeof(ctx->residualBuffer) && ctx->residualBytes == 0) {
-        memcpy(ctx->residualBuffer, data + offset, leftover);
-        ctx->residualBytes = leftover;
-    }
+bool flushUsbAudio(UsbAudioContext *ctx) {
+    if (!waitForAudioRing(ctx)) return false;
+    ctx->frameAccumulator = 0.0;
+    ctx->residualBytes = 0;
+    ctx->framesWritten.store(0);
+    return true;
 }
 
 // ── Raw bytes write (no float, for libFLAC integer path) ────────────
 
 extern "C" {  // resume JNI functions
+
+JNIEXPORT void JNICALL
+Java_com_decent_usbaudio_UsbAudioStream_nativeFinish(JNIEnv *, jobject, jlong h) {
+    finishUsbAudio(reinterpret_cast<UsbAudioContext *>(h));
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_decent_usbaudio_UsbAudioStream_nativeHasWriteError(JNIEnv *, jobject, jlong h) {
+    return reinterpret_cast<UsbAudioContext *>(h)->writeFailed.load();
+}
 
 JNIEXPORT void JNICALL
 Java_com_decent_usbaudio_UsbAudioStream_nativeUsbAudioWriteRaw(
@@ -1169,8 +1167,12 @@ Java_com_decent_usbaudio_UsbAudioStream_nativeUsbAudioWriteRaw(
     if (inputBytes <= 0) return;
 
     int inputBps = inputBitDepth / 8;
-    if (inputBps <= 0) return;
+    if (inputBps <= 0 || inputBytes % inputBps) { failWrite(ctx); return; }
     int totalSamples = inputBytes / inputBps;
+    if (totalSamples % ctx->channelCount != 0 || totalSamples > INT_MAX / ctx->bytesPerSample) {
+        failWrite(ctx);
+        return;
+    }
     int totalFrames = totalSamples / ctx->channelCount;
     int outputBytes = totalSamples * ctx->bytesPerSample;
 
@@ -1179,11 +1181,15 @@ Java_com_decent_usbaudio_UsbAudioStream_nativeUsbAudioWriteRaw(
         free(ctx->transferBuffer);
         ctx->transferBuffer = (uint8_t *)malloc(outputBytes);
         ctx->transferBufferCapacity = ctx->transferBuffer ? outputBytes : 0;
-        if (!ctx->transferBuffer) { LOGE("WriteRaw: OOM"); return; }
+        if (!ctx->transferBuffer) { LOGE("WriteRaw: OOM"); failWrite(ctx); return; }
     }
 
     jbyte *rawData = env->GetByteArrayElements(pcm, nullptr);
-    if (!rawData) return;
+    if (!rawData) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        failWrite(ctx);
+        return;
+    }
 
     // Bit-depth matching: pad input to DAC's bit depth (lossless integer ops).
     // 32-bit input (C.ENCODING_PCM_32BIT) is full-scale int32 and is sent
@@ -1213,15 +1219,14 @@ Java_com_decent_usbaudio_UsbAudioStream_nativeUsbAudioWriteRaw(
     } else {
         LOGE("WriteRaw: unsupported bit-depth conversion %d → %d", inputBitDepth, ctx->bitDepth);
         env->ReleaseByteArrayElements(pcm, rawData, JNI_ABORT);
+        failWrite(ctx);
         return;
     }
 
     env->ReleaseByteArrayElements(pcm, rawData, JNI_ABORT);
 
     // Submit to USB pipeline
-    submitPcmToUrbs(ctx, ctx->transferBuffer, outputBytes);
-
-    ctx->framesWritten += totalFrames;
+    if (!submitPcmToUrbs(ctx, ctx->transferBuffer, outputBytes)) return;
     if (ctx->framesWritten % ctx->sampleRate < (int64_t)totalFrames) {
         LOGI("WriteRaw: %lld frames (~%.0f sec) inflight=%d inputBits=%d fpmf=%.4f fb#%lld",
              (long long)ctx->framesWritten, (double)ctx->framesWritten/ctx->sampleRate,

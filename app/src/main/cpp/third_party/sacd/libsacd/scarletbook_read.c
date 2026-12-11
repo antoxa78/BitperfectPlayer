@@ -62,7 +62,31 @@ static const uint8_t my_friendly_zeros[2048];
 
 /* Prototypes for internal functions */
 static int scarletbook_read_master_toc(scarletbook_handle_t *);
-static int scarletbook_read_area_toc(scarletbook_handle_t *, int);
+static int scarletbook_read_area_toc(scarletbook_handle_t *, int, uint16_t);
+static void free_area(scarletbook_area_t *area);
+
+static void read_area(scarletbook_handle_t *sb, uint32_t primary, uint32_t backup, uint16_t sectors)
+{
+    if ((!primary && !backup) || !sectors || sectors > MAX_AREA_TOC_SIZE_LSN)
+        return;
+    scarletbook_area_t *area = &sb->area[sb->area_count];
+    uint32_t locations[] = { primary, backup };
+    for (int i = 0; i < 2; i++) {
+        if (!locations[i] || (i == 1 && backup == primary)) continue;
+        area->area_data = malloc((size_t)sectors * SACD_LSN_SIZE);
+        if (!area->area_data) return;
+        if (sacd_read_block_raw(sb->sacd, locations[i], sectors, area->area_data) == sectors &&
+            scarletbook_read_area_toc(sb, sb->area_count, sectors)) {
+            if (area->area_toc->channel_count == 2 && area->area_toc->loudspeaker_config == 0)
+                sb->twoch_area_idx = sb->area_count;
+            else
+                sb->mulch_area_idx = sb->area_count;
+            ++sb->area_count;
+            return;
+        }
+        free_area(area);
+    }
+}
 
 
 scarletbook_handle_t *scarletbook_open(sacd_reader_t *sacd)
@@ -79,8 +103,10 @@ scarletbook_handle_t *scarletbook_open(sacd_reader_t *sacd)
     sb->frame.data = (uint8_t *) malloc(MAX_DST_SIZE);			//(1024 * 64)
 #endif
 
-    if (!sb->frame.data)
+    if (!sb->frame.data) {
+        free(sb);
         return NULL;
+    }
 
     sb->sacd      = sacd;
     sb->twoch_area_idx = -1;
@@ -90,154 +116,17 @@ scarletbook_handle_t *scarletbook_open(sacd_reader_t *sacd)
     {
         fwprintf(stdout, L"scarletbook_open: Can't read Master TOC !!\n");
         LOG(lm_main, LOG_ERROR, ("Error: scarletbook_open: Can't read Master TOC !!"));
-        free(sb->frame.data);
-        free(sb);
+        scarletbook_close(sb);
         return NULL;
     }
 
-    if (sb->master_toc->area_1_toc_1_start > 0) // Area 1 (TWOCHTOC) TOC-1
-    {
-        int flag_use_toc1 = 0;
-        int flag_use_toc2 = 0;
-
-        sb->area[sb->area_count].area_data = malloc(sb->master_toc->area_1_toc_size * SACD_LSN_SIZE);
-        if (sb->area[sb->area_count].area_data == NULL)
-        {
-            fwprintf(stdout, L"Can't alocate memory for Area 1 (TWOCHTOC) TOC-1 !!\n");
-            LOG(lm_main, LOG_ERROR, ("Error: Can't alocate memory for Area 1 (TWOCHTOC) TOC-1 !!"));
-        }
-        else
-        {
-            if (!sacd_read_block_raw(sacd, sb->master_toc->area_1_toc_1_start,(uint32_t) sb->master_toc->area_1_toc_size, sb->area[sb->area_count].area_data))
-            {
-                fwprintf(stdout, L"Can't read Area 1 (TWOCHTOC) TOC-1 !! Trying to read and use TOC-2...\n");
-                LOG(lm_main, LOG_NOTICE, ("Warning: Can't read Area 1 (TWOCHTOC) TOC-1 !! Trying to read and use TOC-2..."));
-                flag_use_toc2 = 1;               
-            }
-            else
-              flag_use_toc1 = 1;
-
-            // check if Area 1 (TWOCHTOC) TOC-1 is identical with backup AREA 1 (TWOCHTOC) TOC-2
-            if (sb->master_toc->area_1_toc_2_start > 0) // Area 1 (TWOCHTOC) TOC-2
-            {
-                sb->area[2].area_data = malloc(sb->master_toc->area_1_toc_size * SACD_LSN_SIZE);
-                if (sb->area[2].area_data == NULL)
-                {
-                    fwprintf(stdout, L"Error: Can't alocate memory for backup Area 1 (TWOCHTOC) TOC-2.\n");
-                    LOG(lm_main, LOG_ERROR, ("Error: Can't alocate memory for backup Area 1 (TWOCHTOC) TOC-2."));
-                    flag_use_toc2 = 0;
-                }
-                else
-                {
-                    if (!sacd_read_block_raw(sacd, sb->master_toc->area_1_toc_2_start, (uint32_t)sb->master_toc->area_1_toc_size, sb->area[2].area_data))
-                    {
-                        fwprintf(stdout, L"Warning: can't read Area 1 (TWOCHTOC) TOC-2 !! There are some errros on disc !\n");
-                        LOG(lm_main, LOG_NOTICE, ("Warning: can't read Area 1 (TWOCHTOC) TOC-2 !! There are some errros on disc !"));
-                        flag_use_toc2 = 0;
-                    }
-                    else  // compare
-                    {
-                        // if not identical then copy TOC-2 in TOC-1. 
-                        int res_cmp = memcmp((const void *)sb->area[sb->area_count].area_data, (const void *)sb->area[2].area_data, (size_t)((size_t)sb->master_toc->area_1_toc_size * SACD_LSN_SIZE));
-                        if (res_cmp != 0x00)
-                        {
-                            fwprintf(stdout, L"Warning: Area 1 (TWOCHTOC) TOC-1 did not match with Area 1 (TWOCHTOC) TOC-2. Disc has some errors !! Using TOC-1... \n");
-                            LOG(lm_main, LOG_NOTICE, ("Warning: Area 1 (TWOCHTOC) TOC-1 did not match with Area 1 (TWOCHTOC) TOC-2. Disc has some errors !! Using TOC-1... "));
-                            flag_use_toc1 = 1;
-                            flag_use_toc2 = 0;
-                        }
-                    }
-                    if (flag_use_toc2 == 1)
-                        memcpy((void *)sb->area[sb->area_count].area_data, (void *)sb->area[2].area_data, (size_t)((size_t)sb->master_toc->area_1_toc_size * SACD_LSN_SIZE));
-
-                    free(sb->area[2].area_data);
-                }
-                
-            }
-
-            if (((flag_use_toc1 == 1) || (flag_use_toc2 == 1)) &&
-                (scarletbook_read_area_toc(sb, sb->area_count) == 1))
-            {
-                ++sb->area_count;
-            }
-            else
-                fwprintf(stdout, L"libsacdread: Erors processing Area 1 (TWOCHTOC)!!\n");                        
-        }
-
-    }
- 
-    if (sb->master_toc->area_2_toc_1_start > 0) //  Area 2 (MULCHTOC) TOC-1
-    {
-        int flag_use_toc1 = 0;
-        int flag_use_toc2 = 0;
-
-        sb->area[sb->area_count].area_data = malloc(sb->master_toc->area_2_toc_size * SACD_LSN_SIZE);
-        if (!sb->area[sb->area_count].area_data)
-        {
-            fwprintf(stdout, L"Error: can't alocate memory for Area 2 (MULCHTOC) TOC-1 !!\n");
-            LOG(lm_main, LOG_ERROR, ("Error: can't alocate memory for Area 2 (MULCHTOC) TOC-1 !!"));
-        }
-        else
-        {
-            if (!sacd_read_block_raw(sacd, sb->master_toc->area_2_toc_1_start, (uint32_t)sb->master_toc->area_2_toc_size, sb->area[sb->area_count].area_data))
-            {
-                fwprintf(stdout, L"Error: can't read Area 2 (MULCHTOC) TOC-1 !! Trying to read and use TOC-2...\n");
-                LOG(lm_main, LOG_ERROR, ("Error: can't read Area 2 (MULCHTOC) TOC-1 !! Trying to read and use TOC-2..."));
-                flag_use_toc2 = 1;
-            }
-            else
-                flag_use_toc1 = 1;
-
-            // check if are identical Area 2 (MULCHTOC) TOC-1 with backup Area 2 (MULCHTOC) TOC-2
-            if (sb->master_toc->area_2_toc_2_start > 0) // Area 2 (MULCHTOC) TOC-2
-            {
-                sb->area[3].area_data = malloc(sb->master_toc->area_2_toc_size * SACD_LSN_SIZE);
-
-                if (sb->area[3].area_data == NULL)
-                {
-                    fwprintf(stdout, L"Error: can't alocate memory for backup Area 2 (MULCHTOC)  TOC-2.\n");
-                    flag_use_toc2 = 0;
-                }
-                else 
-                {
-                    if (!sacd_read_block_raw(sacd, sb->master_toc->area_2_toc_2_start, (uint32_t)sb->master_toc->area_2_toc_size, sb->area[3].area_data))
-                    {
-                        fwprintf(stdout, L"Warning: can't read Area 2 (MULCHTOC) TOC-2 !! There are some errros on disc !\n");
-                        LOG(lm_main, LOG_NOTICE, ("Warning: can't read Area 2 (MULCHTOC) TOC-2 !! There are some errros on disc !"));
-                        flag_use_toc2 = 0;
-                    }
-                    else // compare
-                    {
-                        // if not identical then copy TOC-2 in TOC-1.
-                        int res_cmp = memcmp((const void *)sb->area[sb->area_count].area_data, (const void *)sb->area[3].area_data, (size_t)((size_t)sb->master_toc->area_2_toc_size * SACD_LSN_SIZE));
-                        if (res_cmp != 0x00)
-                        {
-                            fwprintf(stdout, L"Warning: Area 2 (MULCHTOC) TOC-1 did not match with Area 2 (MULCHTOC) TOC-2. Disc has some errors !! Using TOC-1... \n");
-                            flag_use_toc1 = 1;
-                            flag_use_toc2 = 0;
-                        }
-                    }
-                    if (flag_use_toc2 == 1)
-                        memcpy((void *)sb->area[sb->area_count].area_data, (void *)sb->area[2].area_data, (size_t)((size_t)sb->master_toc->area_1_toc_size * SACD_LSN_SIZE));
-
-                    free(sb->area[3].area_data);
-                }
-            }
-
-            if (((flag_use_toc1 == 1) || (flag_use_toc2 == 1) ) &&
-                ( scarletbook_read_area_toc(sb, sb->area_count) == 1) )
-            {
-                ++sb->area_count;               
-            }
-            else
-              fwprintf(stdout, L"Error processing Area 2 (MULCHTOC). \n");
-        }
-    }
+    master_toc_t *master = sb->master_toc;
+    read_area(sb, master->area_1_toc_1_start, master->area_1_toc_2_start, master->area_1_toc_size);
+    read_area(sb, master->area_2_toc_1_start, master->area_2_toc_2_start, master->area_2_toc_size);
 
     if (sb->area_count == 0)
     {
-        free(sb->frame.data);
-        free(sb);
+        scarletbook_close(sb);
         return NULL;
     }
 
@@ -248,7 +137,7 @@ static void free_area(scarletbook_area_t *area)
 {
     int i;
     
-    for (i = 0; i < area->area_toc->track_count; i++)
+    for (i = 0; area->area_toc && i < area->area_toc->track_count; i++)
     {
         free(area->area_track_text[i].track_type_title);
         free(area->area_track_text[i].track_type_performer);
@@ -272,6 +161,8 @@ static void free_area(scarletbook_area_t *area)
     free(area->copyright);
     free(area->description_phonetic);
     free(area->copyright_phonetic);
+    free(area->area_data);
+    memset(area, 0, sizeof(*area));
 }
 
 void scarletbook_close(scarletbook_handle_t *handle)
@@ -279,17 +170,8 @@ void scarletbook_close(scarletbook_handle_t *handle)
     if (!handle)
         return;
 
-    if (has_two_channel(handle))
-    {
-        free_area(&handle->area[handle->twoch_area_idx]);
-        free(handle->area[handle->twoch_area_idx].area_data);
-    }
-
-    if (has_multi_channel(handle))
-    {
-        free_area(&handle->area[handle->mulch_area_idx]);
-        free(handle->area[handle->mulch_area_idx].area_data);
-    }
+    for (int i = 0; i < handle->area_count; i++)
+        free_area(&handle->area[i]);
 
     {
         master_text_t *mt = &handle->master_text;
@@ -322,6 +204,18 @@ void scarletbook_close(scarletbook_handle_t *handle)
     free(handle);
     handle = 0;
 }
+/* Optional strings in the master text and area header occupy a single sector. */
+static int read_sector_string(uint8_t *sector, uint16_t offset, char *charset, char **out)
+{
+    if (!offset) return 1;
+    if (offset >= SACD_LSN_SIZE) return 0;
+    char *start = (char *)sector + offset;
+    char *end = memchr(start, 0, SACD_LSN_SIZE - offset);
+    if (!end) return 0;
+    *out = charset_convert(start, end - start, charset, "UTF-8");
+    return *out != NULL;
+}
+
 //  Read Master TOC
 //   input scarletbook_handle_t *handle
 //   User  must  free (master_toc_t *) handle->master_data
@@ -336,7 +230,7 @@ static int scarletbook_read_master_toc(scarletbook_handle_t *handle)
     if (!handle->master_data)
         return 0;
 
-    if (!sacd_read_block_raw(handle->sacd, START_OF_MASTER_TOC, MASTER_TOC_LEN, handle->master_data))
+    if (sacd_read_block_raw(handle->sacd, START_OF_MASTER_TOC, MASTER_TOC_LEN, handle->master_data) != MASTER_TOC_LEN)
         return 0;
 
     master_toc = handle->master_toc = (master_toc_t *) handle->master_data;
@@ -452,39 +346,23 @@ static int scarletbook_read_master_toc(scarletbook_handle_t *handle)
                 current_charset = (char *)character_set[2]; // set default  to 'ISO-8859-1'
 
 
-            if (master_text->album_title_position)
-                handle->master_text.album_title = charset_convert((char *) master_text + master_text->album_title_position, strlen((char *) master_text + master_text->album_title_position), current_charset, "UTF-8");
-            if (master_text->album_title_phonetic_position)
-                handle->master_text.album_title_phonetic = charset_convert((char *) master_text + master_text->album_title_phonetic_position, strlen((char *) master_text + master_text->album_title_phonetic_position), current_charset, "UTF-8");
-            if (master_text->album_artist_position)
-                handle->master_text.album_artist = charset_convert((char *) master_text + master_text->album_artist_position, strlen((char *) master_text + master_text->album_artist_position), current_charset, "UTF-8");
-            if (master_text->album_artist_phonetic_position)
-                handle->master_text.album_artist_phonetic = charset_convert((char *) master_text + master_text->album_artist_phonetic_position, strlen((char *) master_text + master_text->album_artist_phonetic_position), current_charset, "UTF-8");
-            if (master_text->album_publisher_position)
-                handle->master_text.album_publisher = charset_convert((char *) master_text + master_text->album_publisher_position, strlen((char *) master_text + master_text->album_publisher_position), current_charset, "UTF-8");
-            if (master_text->album_publisher_phonetic_position)
-                handle->master_text.album_publisher_phonetic = charset_convert((char *) master_text + master_text->album_publisher_phonetic_position, strlen((char *) master_text + master_text->album_publisher_phonetic_position), current_charset, "UTF-8");
-            if (master_text->album_copyright_position)
-                handle->master_text.album_copyright = charset_convert((char *) master_text + master_text->album_copyright_position, strlen((char *) master_text + master_text->album_copyright_position), current_charset, "UTF-8");
-            if (master_text->album_copyright_phonetic_position)
-                handle->master_text.album_copyright_phonetic = charset_convert((char *) master_text + master_text->album_copyright_phonetic_position, strlen((char *) master_text + master_text->album_copyright_phonetic_position), current_charset, "UTF-8");
+            if (!read_sector_string(p, master_text->album_title_position, current_charset, &handle->master_text.album_title)) return 0;
+            if (!read_sector_string(p, master_text->album_title_phonetic_position, current_charset, &handle->master_text.album_title_phonetic)) return 0;
+            if (!read_sector_string(p, master_text->album_artist_position, current_charset, &handle->master_text.album_artist)) return 0;
+            if (!read_sector_string(p, master_text->album_artist_phonetic_position, current_charset, &handle->master_text.album_artist_phonetic)) return 0;
+            if (!read_sector_string(p, master_text->album_publisher_position, current_charset, &handle->master_text.album_publisher)) return 0;
+            if (!read_sector_string(p, master_text->album_publisher_phonetic_position, current_charset, &handle->master_text.album_publisher_phonetic)) return 0;
+            if (!read_sector_string(p, master_text->album_copyright_position, current_charset, &handle->master_text.album_copyright)) return 0;
+            if (!read_sector_string(p, master_text->album_copyright_phonetic_position, current_charset, &handle->master_text.album_copyright_phonetic)) return 0;
 
-            if (master_text->disc_title_position)
-                handle->master_text.disc_title = charset_convert((char *) master_text + master_text->disc_title_position, strlen((char *) master_text + master_text->disc_title_position), current_charset, "UTF-8");
-            if (master_text->disc_title_phonetic_position)
-                handle->master_text.disc_title_phonetic = charset_convert((char *) master_text + master_text->disc_title_phonetic_position, strlen((char *) master_text + master_text->disc_title_phonetic_position), current_charset, "UTF-8");
-            if (master_text->disc_artist_position)
-                handle->master_text.disc_artist = charset_convert((char *) master_text + master_text->disc_artist_position, strlen((char *) master_text + master_text->disc_artist_position), current_charset, "UTF-8");
-            if (master_text->disc_artist_phonetic_position)
-                handle->master_text.disc_artist_phonetic = charset_convert((char *) master_text + master_text->disc_artist_phonetic_position, strlen((char *) master_text + master_text->disc_artist_phonetic_position), current_charset, "UTF-8");
-            if (master_text->disc_publisher_position)
-                handle->master_text.disc_publisher = charset_convert((char *) master_text + master_text->disc_publisher_position, strlen((char *) master_text + master_text->disc_publisher_position), current_charset, "UTF-8");
-            if (master_text->disc_publisher_phonetic_position)
-                handle->master_text.disc_publisher_phonetic = charset_convert((char *) master_text + master_text->disc_publisher_phonetic_position, strlen((char *) master_text + master_text->disc_publisher_phonetic_position), current_charset, "UTF-8");
-            if (master_text->disc_copyright_position)
-                handle->master_text.disc_copyright = charset_convert((char *) master_text + master_text->disc_copyright_position, strlen((char *) master_text + master_text->disc_copyright_position), current_charset, "UTF-8");
-            if (master_text->disc_copyright_phonetic_position)
-                handle->master_text.disc_copyright_phonetic = charset_convert((char *) master_text + master_text->disc_copyright_phonetic_position, strlen((char *) master_text + master_text->disc_copyright_phonetic_position), current_charset, "UTF-8");
+            if (!read_sector_string(p, master_text->disc_title_position, current_charset, &handle->master_text.disc_title)) return 0;
+            if (!read_sector_string(p, master_text->disc_title_phonetic_position, current_charset, &handle->master_text.disc_title_phonetic)) return 0;
+            if (!read_sector_string(p, master_text->disc_artist_position, current_charset, &handle->master_text.disc_artist)) return 0;
+            if (!read_sector_string(p, master_text->disc_artist_phonetic_position, current_charset, &handle->master_text.disc_artist_phonetic)) return 0;
+            if (!read_sector_string(p, master_text->disc_publisher_position, current_charset, &handle->master_text.disc_publisher)) return 0;
+            if (!read_sector_string(p, master_text->disc_publisher_phonetic_position, current_charset, &handle->master_text.disc_publisher_phonetic)) return 0;
+            if (!read_sector_string(p, master_text->disc_copyright_position, current_charset, &handle->master_text.disc_copyright)) return 0;
+            if (!read_sector_string(p, master_text->disc_copyright_phonetic_position, current_charset, &handle->master_text.disc_copyright_phonetic)) return 0;
         }
 
         p += SACD_LSN_SIZE;
@@ -501,7 +379,22 @@ static int scarletbook_read_master_toc(scarletbook_handle_t *handle)
     return 1;
 }
 
-static int scarletbook_read_area_toc(scarletbook_handle_t *handle, int area_idx)
+/* Text offsets are byte offsets from this language's SACDTTxt header. Stop at
+ * the next TOC record, including the next language, or the 32-sector limit. */
+static size_t track_text_sectors(const uint8_t *p, size_t remaining)
+{
+    size_t count = 1;
+    while (count < remaining && count < 32) {
+        const uint8_t *next = p + count * SACD_LSN_SIZE;
+        if (!memcmp(next, "SACDTTxt", 8) || !memcmp(next, "SACDTRL1", 8) ||
+            !memcmp(next, "SACDTRL2", 8) || !memcmp(next, "SACD_IGL", 8) ||
+            !memcmp(next, "SACD_ACC", 8)) break;
+        ++count;
+    }
+    return count;
+}
+
+static int scarletbook_read_area_toc(scarletbook_handle_t *handle, int area_idx, uint16_t allocated_sectors)
 {
     int                 i, j;
     area_toc_t         *area_toc;
@@ -527,6 +420,7 @@ static int scarletbook_read_area_toc(scarletbook_handle_t *handle, int area_idx)
     }
 
     SWAP16(area_toc->size);
+    if (!area_toc->size || area_toc->size > allocated_sectors) return 0;
     SWAP32(area_toc->track_start);
     SWAP32(area_toc->track_end);
     SWAP16(area_toc->area_description_offset);
@@ -559,29 +453,15 @@ static int scarletbook_read_area_toc(scarletbook_handle_t *handle, int area_idx)
     else
         current_charset = (char *)character_set[2]; // set default  to 'ISO-8859-1'    
 
-    if (area_toc->area_description_offset)
-        area->description = charset_convert((char *)area_toc + area_toc->area_description_offset, strlen((char *)area_toc + area_toc->area_description_offset), current_charset, "UTF-8");
-    if (area_toc->copyright_offset)
-        area->copyright = charset_convert((char *) area_toc + area_toc->copyright_offset, strlen((char *) area_toc + area_toc->copyright_offset), current_charset, "UTF-8");
-    if (area_toc->area_description_phonetic_offset)
-        area->description_phonetic = charset_convert((char *)area_toc + area_toc->area_description_phonetic_offset, strlen((char *)area_toc + area_toc->area_description_phonetic_offset), current_charset, "UTF-8");
-    if (area_toc->copyright_phonetic_offset)
-        area->copyright_phonetic = charset_convert((char *) area_toc + area_toc->copyright_phonetic_offset, strlen((char *) area_toc + area_toc->copyright_phonetic_offset), current_charset, "UTF-8");
+    if (!read_sector_string(area_data, area_toc->area_description_offset, current_charset, &area->description)) return 0;
+    if (!read_sector_string(area_data, area_toc->copyright_offset, current_charset, &area->copyright)) return 0;
+    if (!read_sector_string(area_data, area_toc->area_description_phonetic_offset, current_charset, &area->description_phonetic)) return 0;
+    if (!read_sector_string(area_data, area_toc->copyright_phonetic_offset, current_charset, &area->copyright_phonetic)) return 0;
 
     if (area_toc->version.major > SUPPORTED_VERSION_MAJOR || area_toc->version.minor > SUPPORTED_VERSION_MINOR)
     {
         fwprintf(stdout, L"Notice in scarletbook_read_area_toc(): Unsupported area_toc version: %2i.%2i\n", area_toc->version.major, area_toc->version.minor);
         LOG(lm_main, LOG_NOTICE, ("Notice in scarletbook_read_area_toc(): Unsupported area_toc version: %2i.%2i", area_toc->version.major, area_toc->version.minor));
-    }
-
-    // is this the 2 channel?
-    if (area_toc->channel_count == 2 && area_toc->loudspeaker_config == 0)
-    {
-        handle->twoch_area_idx = area_idx;
-    }
-    else
-    {
-        handle->mulch_area_idx = area_idx;
     }
 
     // Area_TOC_0 size is one SACD_LSN_SIZE
@@ -610,6 +490,7 @@ static int scarletbook_read_area_toc(scarletbook_handle_t *handle, int area_idx)
         }
         else if (strncmp((char *) p, "SACD_IGL", 8) == 0)   // ISRC_and_Genre_List must always be present in an Area TOC. The length of ISRC_and_Genre_List is always two Sectors
         {
+            if (area_toc->size - total_sectors_read < 2) return 0;
             area->area_isrc_genre = (area_isrc_genre_t *) p;
             for (i = 0; i < area_toc->track_count; i++)
             {
@@ -620,11 +501,14 @@ static int scarletbook_read_area_toc(scarletbook_handle_t *handle, int area_idx)
         }
         else if (strncmp((char *) p, "SACD_ACC", 8) == 0)   // Access_List must be present if the Audio Area is DST coded. If the current Audio Area is Plain DSD, the Access_List is not allowed to be present.
         {
-            // skip
+            if (area_toc->size - total_sectors_read < 32) return 0;
             p += SACD_LSN_SIZE * 32;total_sectors_read +=32;
         }                
         else if ((area_toc->track_text_offset != 0) && strncmp((char *) p, "SACDTTxt", 8) == 0)  // Track_Text is only present if Track_Text_Ptr is not set to zero
         {   //The maximum length of Track_Text is 32 Sectors
+            size_t sectors = track_text_sectors(p, area_toc->size - total_sectors_read);
+            size_t bytes = sectors * SACD_LSN_SIZE;
+            char *end = (char *)p + bytes;
             // we discard all other SACDTTxt entries  ; If Track_Text is present, it must contain minimally one Text_Item
             //for (c=1; c<=N_Text_Channels; c++)
             if (sacd_text_idx == 0) // N_Text_Channels
@@ -647,7 +531,8 @@ static int scarletbook_read_area_toc(scarletbook_handle_t *handle, int area_idx)
                     //LOG(lm_main, LOG_NOTICE, ("scarletbook_read: read_area_toc() ; area_text->track_text_position, Track_Text_Item_Ptr[0][%d] =%d",i,area_text->track_text_position[i]));
                     if (area_text->track_text_position[i] > 0)
                     {
-                        track_ptr = (char *) (p + area_text->track_text_position[i]);
+                        if (area_text->track_text_position[i] > bytes - 4) return 0;
+                        track_ptr = (char *)p + area_text->track_text_position[i];
                         //DEBUG
                         //print_hex_dump(LOG_NOTICE, "N_Items:", 64, 1, track_ptr, 64, 1);
                         track_items = *track_ptr; //N_Items[c][tno], 1 byte, values 1..10
@@ -656,6 +541,7 @@ static int scarletbook_read_area_toc(scarletbook_handle_t *handle, int area_idx)
                         track_ptr += 4;    // ---> Text_Item[c][tno][item], format TOC_Text
                         for (j = 0; j < track_items; j++)  // for (item=1; item<=N_Items[c][tno]; item++)
                         {   // Text_Item[c][tno][item] , format is TOC_Text {Text_Type 1byte, Padding1 1 byte, Sp_String, Padding2 0..3} total lenght = 4 byte
+                            if (end - track_ptr < 3) return 0;
                             track_type = *track_ptr;  //  Text_Type , 1 byte
                             track_ptr++;              // Padding1 , 1 byte, must allways have value = 0x20 !!!!
                             // check to see if it is 0x20
@@ -670,9 +556,11 @@ static int scarletbook_read_area_toc(scarletbook_handle_t *handle, int area_idx)
                                 All Characters in a Special_String must belong to one and the same character set.
                                 Sp_String or Special_String is a sequence of Special_Char one or two byte characters, terminated by a zero Special_Char.
                             */
+                            char *terminator = memchr(track_ptr, 0, end - track_ptr);
+                            if (!terminator) return 0;
                             if (*track_ptr != 0)
                             {
-                                int track_text_len=strlen(track_ptr);
+                                int track_text_len = (int)(terminator - track_ptr);
                                 if (track_text_len > 1024)
                                 {
                                     fwprintf(stdout, L"\n\n Warning: The lenght of track text is bigger than 1024!!; area_idx=%d; track_type=0x%02x; track number=%d", area_idx, track_type, i + 1);
@@ -697,7 +585,8 @@ static int scarletbook_read_area_toc(scarletbook_handle_t *handle, int area_idx)
                                 //LOG(lm_main, LOG_NOTICE, ("Notice: track_ptr:%s; strlen()=%d; track_type=0x%02x; track number=%d", track_ptr, track_text_len, track_type, i + 1));
 
                                 char *track_text_converted_ptr = charset_convert(track_ptr, track_text_len, current_charset, "UTF-8");
-                                if(track_text_converted_ptr == NULL || strlen(track_text_converted_ptr)==0)
+                                if (!track_text_converted_ptr) return 0;
+                                if (!*track_text_converted_ptr)
                                 {
                                     fwprintf(stdout, L"\n\n Error: Cannot convert to UTF8 the track text!!; track_type=0x%02x; track number=%d", track_type, i + 1);
                                     LOG(lm_main, LOG_ERROR, ("Error: Cannot convert to UTF8 the track text!!; track_type=0x%02x; track number=%d", track_type, i+1));
@@ -705,68 +594,73 @@ static int scarletbook_read_area_toc(scarletbook_handle_t *handle, int area_idx)
                                 //DEBUG
                                 LOG(lm_main, LOG_NOTICE, ("Notice: track_text_converted_ptr --> UTF8:%s; strlen()=%d; track_type=0x%02x; track number=%d", track_text_converted_ptr, (int)strlen(track_text_converted_ptr) ,track_type, i + 1));
 
+                                char **field = NULL;
                                 switch (track_type)
                                 {
                                     case TRACK_TYPE_TITLE:
-                                        area->area_track_text[i].track_type_title = track_text_converted_ptr;
+                                        field = &area->area_track_text[i].track_type_title;
                                         break;
                                     case TRACK_TYPE_PERFORMER:
-                                        area->area_track_text[i].track_type_performer = track_text_converted_ptr;
+                                        field = &area->area_track_text[i].track_type_performer;
                                         break;
                                     case TRACK_TYPE_SONGWRITER:
-                                        area->area_track_text[i].track_type_songwriter = track_text_converted_ptr;
+                                        field = &area->area_track_text[i].track_type_songwriter;
                                         break;
                                     case TRACK_TYPE_COMPOSER:
-                                        area->area_track_text[i].track_type_composer = track_text_converted_ptr;
+                                        field = &area->area_track_text[i].track_type_composer;
                                         break;
                                     case TRACK_TYPE_ARRANGER:
-                                        area->area_track_text[i].track_type_arranger = track_text_converted_ptr;
+                                        field = &area->area_track_text[i].track_type_arranger;
                                         break;
                                     case TRACK_TYPE_MESSAGE:
-                                        area->area_track_text[i].track_type_message = track_text_converted_ptr;
+                                        field = &area->area_track_text[i].track_type_message;
                                         break;
                                     case TRACK_TYPE_EXTRA_MESSAGE:
-                                        area->area_track_text[i].track_type_extra_message = track_text_converted_ptr;
+                                        field = &area->area_track_text[i].track_type_extra_message;
                                         break;
                                     case TRACK_TYPE_COPYRIGHT:
-                                        area->area_track_text[i].track_type_copyright = track_text_converted_ptr;
+                                        field = &area->area_track_text[i].track_type_copyright;
                                         break;
                                     case TRACK_TYPE_TITLE_PHONETIC:
-                                        area->area_track_text[i].track_type_title_phonetic = track_text_converted_ptr;
+                                        field = &area->area_track_text[i].track_type_title_phonetic;
                                         break;
                                     case TRACK_TYPE_PERFORMER_PHONETIC:
-                                        area->area_track_text[i].track_type_performer_phonetic = track_text_converted_ptr;
+                                        field = &area->area_track_text[i].track_type_performer_phonetic;
                                         break;
                                     case TRACK_TYPE_SONGWRITER_PHONETIC:
-                                        area->area_track_text[i].track_type_songwriter_phonetic = track_text_converted_ptr;
+                                        field = &area->area_track_text[i].track_type_songwriter_phonetic;
                                         break;
                                     case TRACK_TYPE_COMPOSER_PHONETIC:
-                                        area->area_track_text[i].track_type_composer_phonetic = track_text_converted_ptr;
+                                        field = &area->area_track_text[i].track_type_composer_phonetic;
                                         break;
                                     case TRACK_TYPE_ARRANGER_PHONETIC:
-                                        area->area_track_text[i].track_type_arranger_phonetic = track_text_converted_ptr;
+                                        field = &area->area_track_text[i].track_type_arranger_phonetic;
                                         break;
                                     case TRACK_TYPE_MESSAGE_PHONETIC:
-                                        area->area_track_text[i].track_type_message_phonetic = track_text_converted_ptr;
+                                        field = &area->area_track_text[i].track_type_message_phonetic;
                                         break;
                                     case TRACK_TYPE_EXTRA_MESSAGE_PHONETIC:
-                                        area->area_track_text[i].track_type_extra_message_phonetic = track_text_converted_ptr;
+                                        field = &area->area_track_text[i].track_type_extra_message_phonetic;
                                         break;
                                     case TRACK_TYPE_COPYRIGHT_PHONETIC:
-                                        area->area_track_text[i].track_type_copyright_phonetic = track_text_converted_ptr;
+                                        field = &area->area_track_text[i].track_type_copyright_phonetic;
                                         break;                                     
                                     default:
                                         fwprintf(stdout, L"\n\n Notice: Unknown track text type!!\n");
                                         LOG(lm_main, LOG_NOTICE, ("Notice : scarletbook_read_area_toc(), Unknown track text type: 0x%02x", track_type));
                                         break;
                                 }
+                                if (field) {
+                                    free(*field);
+                                    *field = track_text_converted_ptr;
+                                } else {
+                                    free(track_text_converted_ptr);
+                                }
                             }
                             if (j < track_items - 1)
                             {
-                                while (*track_ptr != 0) 
-                                    track_ptr++;
-
-                                while (*track_ptr == 0) // Padding2, 0..3 bytes, value=0x00
+                                track_ptr = terminator + 1;
+                                while (track_ptr < end && *track_ptr == 0) // Padding2, 0..3 bytes, value=0x00
                                     track_ptr++;
                             }
                         } //for (j = 0; j < track_items
@@ -774,8 +668,8 @@ static int scarletbook_read_area_toc(scarletbook_handle_t *handle, int area_idx)
                 } // for (i = 0; i < area_toc->track_count;
             } // end if (sacd_text_idx == 0) // N_Text_Channels
             sacd_text_idx++;
-            p += SACD_LSN_SIZE;total_sectors_read +=1;
-            if(total_sectors_read >= area_toc->size)break;
+            p += bytes;
+            total_sectors_read += sectors;
         }
         else        
         {
@@ -904,10 +798,14 @@ int scarletbook_process_frames(scarletbook_handle_t *handle, uint8_t *read_buffe
         for (packet_info_idx = 0; packet_info_idx < handle->audio_sector.header.packet_info_count; packet_info_idx++) //&& (sector_bad_reads == 0)
         {
             audio_packet_info_t* packet = &handle->audio_sector.packet[packet_info_idx];
-            if(packet->packet_length > MAX_PACKET_SIZE)
+            size_t available = (size_t)(read_buffer_ptr_blocks + SACD_LSN_SIZE - read_buffer_ptr);
+            if (packet->packet_length > MAX_PACKET_SIZE || packet->packet_length > available ||
+                (packet->data_type == DATA_TYPE_AUDIO && packet->frame_start &&
+                 frame_info_idx >= handle->audio_sector.header.frame_info_count))
             {
                 sector_bad_reads = 1;
-                continue;
+                handle->frame.started = 0;
+                break;
             }
             switch (packet->data_type) 
             {

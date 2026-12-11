@@ -104,7 +104,9 @@ class MpdServer(private val context: Context) {
 
     @Volatile private var running = false
     private var serverSocket: ServerSocket? = null
-    private val clients = Executors.newCachedThreadPool { r -> Thread(r, "mpd-client").apply { isDaemon = true } }
+    private val sockets = mutableSetOf<Socket>()
+    private val clients = java.util.concurrent.ThreadPoolExecutor(0, 12, 30, TimeUnit.SECONDS,
+        java.util.concurrent.SynchronousQueue(), { r -> Thread(r, "mpd-client").apply { isDaemon = true } })
     private val scheduler = Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "mpd-poll").apply { isDaemon = true } }
 
     @Volatile private var controller: MediaController? = null
@@ -114,7 +116,10 @@ class MpdServer(private val context: Context) {
     fun getClientCount(): Int = clientCount.get()
     /** Port actually bound, or the configured port if not yet bound. */
     @Volatile private var boundPort = 0
-    fun getPort(): Int = if (boundPort > 0) boundPort else getConfiguredPort(appContext)
+    @Volatile var bindFailed = false
+        private set
+    val requestedPort = getConfiguredPort(appContext)
+    fun getPort(): Int = boundPort
 
     /** Re-applies the mDNS preference after it (or the password) changes. */
     fun refreshMdns() = updateMdns()
@@ -123,7 +128,7 @@ class MpdServer(private val context: Context) {
         if (!running || !isMdnsEnabled(appContext)) {
             mdns.stop()
         } else if (boundPort > 0) {
-            mdns.start(boundPort, getPassword().isNotEmpty())
+            mdns.start(boundPort, PrivateCredentials.hasMpdPassword(settings))
         }
     }
 
@@ -174,11 +179,13 @@ class MpdServer(private val context: Context) {
         Log.i(TAG, "MPD server starting on port ${getConfiguredPort(appContext)}")
     }
 
-    fun stop() {
+    @Synchronized fun stop() {
         running = false
         boundPort = 0
         mdns.stop()
         try { serverSocket?.close() } catch (_: Exception) {}
+        sockets.forEach { runCatching { it.close() } }
+        sockets.clear()
         clients.shutdownNow()
         scheduler.shutdownNow()
         library.cancel()
@@ -196,7 +203,14 @@ class MpdServer(private val context: Context) {
             controllerFuture = future
             future.addListener({
                 try {
-                    controller = future.get()
+                    val connected = future.get()
+                    if (!running) return@addListener
+                    controller = connected
+                    connected.addListener(object : Player.Listener {
+                        override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) {
+                            if (running) syncIdsIfNeeded(connected)
+                        }
+                    })
                     Log.i(TAG, "MPD bridge connected to PlaybackService")
                 } catch (e: Exception) {
                     Log.w(TAG, "MediaController connect failed attempt $attempt: ${e.message}")
@@ -210,29 +224,44 @@ class MpdServer(private val context: Context) {
     }
 
     private fun acceptLoop() {
-        val port = getPort()
+        val port = requestedPort
         var ss: ServerSocket? = null
         for (i in 1..3) {
             if (!running) return
+            val s = ServerSocket()
             try {
-                val s = ServerSocket()
                 s.reuseAddress = true
                 s.bind(InetSocketAddress(port))
                 ss = s; break
             } catch (e: Exception) {
+                s.close()
                 Log.e(TAG, "MPD bind attempt $i failed on $port", e)
-                try { Thread.sleep(8000) } catch (_: InterruptedException) { return }
+                if (i < 3) try { Thread.sleep(8000) } catch (_: InterruptedException) { return }
             }
         }
-        if (ss == null) { Log.e(TAG, "MPD disabled: cannot bind $port"); return }
-        serverSocket = ss
-        boundPort = port
-        updateMdns()
-        val pwdInfo = if (getPassword().isNotEmpty()) " (password set)" else ""
+        if (ss == null) {
+            bindFailed = true
+            Log.e(TAG, "MPD disabled: cannot bind $port")
+            return
+        }
+        synchronized(this) {
+            if (!running) { ss.close(); return }
+            serverSocket = ss
+            boundPort = port
+            updateMdns()
+        }
+        val pwdInfo = if (PrivateCredentials.hasMpdPassword(settings)) " (password set)" else ""
         Log.i(TAG, "MPD server listening on $port — configure MALP host=<shield-ip> port=$port$pwdInfo")
         while (running) {
             val sock = try { ss.accept() } catch (_: Exception) { break }
-            clients.execute(Client(sock))
+            synchronized(this) {
+                if (!running) { sock.close(); return }
+                sockets.add(sock)
+                try { clients.execute(Client(sock)) } catch (_: java.util.concurrent.RejectedExecutionException) {
+                    sockets.remove(sock)
+                    sock.close()
+                }
+            }
         }
     }
 
@@ -294,14 +323,25 @@ class MpdServer(private val context: Context) {
         if (Looper.myLooper() == Looper.getMainLooper()) return block(c)
         var res: T? = null; var err: Throwable? = null
         val latch = CountDownLatch(1)
-        mainHandler.post { try { res = block(c) } catch (t: Throwable) { err = t } finally { latch.countDown() } }
-        if (!latch.await(HOP_TIMEOUT_MS, TimeUnit.MILLISECONDS)) throw MpdAck(ACK_SYSTEM, "player busy")
+        val pending = java.util.concurrent.atomic.AtomicBoolean(true)
+        mainHandler.post {
+            if (pending.compareAndSet(true, false)) {
+                try { if (running) res = block(c) else throw MpdAck(ACK_SYSTEM, "server stopped") }
+                catch (t: Throwable) { err = t } finally { latch.countDown() }
+            }
+        }
+        try {
+            if (!latch.await(HOP_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                if (pending.compareAndSet(true, false)) throw MpdAck(ACK_SYSTEM, "player busy")
+                latch.await()
+            }
+        } finally { pending.set(false) }
         err?.let { e ->
             if (e is MpdAck) throw e
             // Without this the client only sees "ACK 52 error"; the real cause (a listener
             // throwing during the player call, for example) would be swallowed.
-            Log.w(TAG, "MPD command failed on the main thread", e)
-            throw MpdAck(ACK_SYSTEM, e.message ?: e.javaClass.simpleName)
+            Log.w(TAG, "MPD command failed on the main thread: ${e.javaClass.simpleName}")
+            throw MpdAck(ACK_SYSTEM, e.javaClass.simpleName)
         }
         @Suppress("UNCHECKED_CAST") return res as T
     }
@@ -322,11 +362,22 @@ class MpdServer(private val context: Context) {
         }
     } catch (_: Exception) { null }
 
+    private var fingerprintTimeline: androidx.media3.common.Timeline? = null
+    private var timelineFingerprint = ""
     private fun buildFingerprint(c: MediaController): String {
-        // count + ordered mediaIds hash
-        val sb = StringBuilder(); sb.append(c.mediaItemCount).append('|')
-        for (i in 0 until minOf(c.mediaItemCount, 512)) sb.append(c.getMediaItemAt(i).mediaId.hashCode()).append(',')
-        return sb.toString()
+        val timeline = c.currentTimeline
+        if (timeline === fingerprintTimeline) return timelineFingerprint
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        val length = java.nio.ByteBuffer.allocate(4)
+        for (i in 0 until c.mediaItemCount) {
+            val bytes = c.getMediaItemAt(i).mediaId.toByteArray()
+            length.putInt(0, bytes.size)
+            digest.update(length.array())
+            digest.update(bytes)
+        }
+        fingerprintTimeline = timeline
+        timelineFingerprint = android.util.Base64.encodeToString(digest.digest(), android.util.Base64.NO_WRAP)
+        return timelineFingerprint
     }
 
     private fun syncIdsIfNeeded(c: MediaController) {
@@ -396,6 +447,7 @@ class MpdServer(private val context: Context) {
     private fun scheduleVersionBump(fp: String) {
         val token = synchronized(qLock) { ++pendingBumpToken }
         mainHandler.postDelayed({
+            if (!running) return@postDelayed
             synchronized(qLock) {
                 if (token != pendingBumpToken) return@synchronized
                 pendingBumpToken = 0
@@ -426,17 +478,18 @@ class MpdServer(private val context: Context) {
 
     private inner class Client(private val sock: Socket) : Runnable {
         override fun run() {
+            binaryLimit.set(8192)
             // Reset per-connection auth (pooled threads reuse ThreadLocal)
-            clientAuth.set(getPassword().isEmpty())
             clientSocket.set(sock)
             clientCount.incrementAndGet()
             try {
+                clientAuth.set(!PrivateCredentials.hasMpdPassword(settings))
                 sock.tcpNoDelay = true
                 // Keep the connection alive through brief network hiccups (the
                 // Shield's Wi-Fi is prone to drops) — helps prevent client-side
                 // "Connection reset" + playlist refetch cycles.
                 try { sock.setKeepAlive(true) } catch (_: Exception) {}
-                val reader = BufferedReader(InputStreamReader(sock.getInputStream(), Charsets.UTF_8))
+                val reader = CommandReader(sock)
                 val writer = BufferedWriter(OutputStreamWriter(sock.getOutputStream(), Charsets.UTF_8))
                 send(writer, "OK MPD $REPORTED_VERSION")
                 while (running && !sock.isClosed) {
@@ -446,7 +499,14 @@ class MpdServer(private val context: Context) {
                     if (t == "command_list_begin" || t == "command_list_ok_begin") {
                         val okEach = t == "command_list_ok_begin"
                         val lines = mutableListOf<String>()
-                        while (true) { val l = reader.readLine() ?: break; if (l.trim() == "command_list_end") break; lines.add(l) }
+                        var chars = 0
+                        while (true) {
+                            val l = reader.readLine() ?: return
+                            if (l.trim() == "command_list_end") break
+                            chars += l.length
+                            if (lines.size >= 1024 || chars > 262144) return
+                            lines.add(l)
+                        }
                         var hadError = false
                         for ((idx, line) in lines.withIndex()) {
                             if (hadError) break
@@ -462,7 +522,7 @@ class MpdServer(private val context: Context) {
                             }
                             catch (_: CloseSignal) { sock.close(); return }
                             catch (e: MpdAck) { sendAck(writer, idx, lineToken(line), e); hadError = true }
-                            catch (e: Exception) { sendAck(writer, idx, lineToken(line), MpdAck(ACK_ERROR, e.message ?: "error")); hadError = true }
+                            catch (e: Exception) { sendAck(writer, idx, lineToken(line), MpdAck(ACK_ERROR, e.javaClass.simpleName)); hadError = true }
                         }
                         // command_list_begin → single "OK"; command_list_ok_begin →
                         // final "OK" after the per-command "list_OK" responses.
@@ -477,19 +537,45 @@ class MpdServer(private val context: Context) {
                     }
                     catch (_: CloseSignal) { break }
                     catch (e: MpdAck) { sendAck(writer, 0, lineToken(raw), e) }
-                    catch (e: Exception) { sendAck(writer, 0, lineToken(raw), MpdAck(ACK_ERROR, e.message ?: "error")) }
+                    catch (e: Exception) { sendAck(writer, 0, lineToken(raw), MpdAck(ACK_ERROR, e.javaClass.simpleName)) }
                 }
-            } catch (e: Exception) { if (running) Log.d(TAG, "client: ${e.message}") }
+            } catch (e: Exception) { if (running) Log.d(TAG, "client: ${e.javaClass.simpleName}") }
             finally {
+                cachedArt.remove()
+                binaryLimit.remove()
                 clientSocket.remove()
+                synchronized(this@MpdServer) { sockets.remove(sock) }
                 clientCount.decrementAndGet(); try { sock.close() } catch (_: Exception) {}
             }
         }
         private fun lineToken(line: String): String = try { tokenize(line).firstOrNull() ?: "" } catch (_: Exception) { "" }
     }
 
-    // Use Client2 as actual client — keep Client stub for binary compat, but acceptLoop uses Client2
-    // Patch: override acceptLoop to use Client2
+    private class CommandReader(private val socket: Socket) {
+        private val input = socket.getInputStream().buffered()
+        fun ready() = input.available() > 0
+
+        fun readLine(): String? {
+            val line = java.io.ByteArrayOutputStream()
+            var ch = input.read()
+            if (ch == -1) return null
+            val deadline = android.os.SystemClock.elapsedRealtime() + 5000L
+            socket.soTimeout = 5000
+            try {
+                while (ch != '\n'.code) {
+                    if (ch == -1 || line.size() >= 8192 || android.os.SystemClock.elapsedRealtime() >= deadline) {
+                        throw java.io.IOException("Incomplete or oversized MPD command")
+                    }
+                    line.write(ch)
+                    ch = input.read()
+                }
+                return line.toString("UTF-8").trimEnd('\r')
+            } catch (e: java.io.IOException) {
+                socket.close()
+                throw e
+            } finally { if (!socket.isClosed) socket.soTimeout = 0 }
+        }
+    }
 
     private fun send(w: BufferedWriter, s: String) { w.write(s); w.write("\n"); w.flush() }
     private fun sendAck(w: BufferedWriter, pos: Int, cmd: String, e: MpdAck) {
@@ -522,8 +608,7 @@ class MpdServer(private val context: Context) {
 
     // ── Dispatch ───────────────────────────────────────────────────────────
 
-    private fun getPassword(): String =
-        appContext.getSharedPreferences("AppSettings", Context.MODE_PRIVATE).getString("mpd_password", "") ?: ""
+    private val settings = appContext.getSharedPreferences("AppSettings", Context.MODE_PRIVATE)
 
     // Per-connection auth flag is stored in Client; execLine checks it via helper below.
     // We pass authenticated state via ThreadLocal for simplicity (each Client thread has its own).
@@ -536,15 +621,16 @@ class MpdServer(private val context: Context) {
     private val idleConsumedCommand: ThreadLocal<Boolean> = ThreadLocal.withInitial { false }
 
     @Throws(MpdAck::class, CloseSignal::class)
-    private fun execLine(line: String, writer: BufferedWriter, reader: BufferedReader? = null) {
-        Log.d(TAG, "MPD <- $line")
+    private fun execLine(line: String, writer: BufferedWriter, reader: CommandReader? = null) {
         val toks = tokenize(line)
         if (toks.isEmpty()) return
         val cmd = toks[0].lowercase()
+        // Both passwords and ordinary command arguments can contain credentials.
+        val logCommand = cmd.takeIf { it in SUPPORTED_COMMANDS } ?: "unknown"
+        Log.d(TAG, "MPD <- $logCommand")
         val args = toks.drop(1)
         // Password handling: always allow password/close/ping even when auth required
-        val pwd = getPassword()
-        val needAuth = pwd.isNotEmpty() && !(clientAuth.get() ?: false)
+        val needAuth = PrivateCredentials.hasMpdPassword(settings) && !(clientAuth.get() ?: false)
         if (needAuth && cmd !in setOf("password", "close", "ping")) {
             throw MpdAck(ACK_PASSWORD, "password required")
         }
@@ -559,6 +645,7 @@ class MpdServer(private val context: Context) {
             return
         }
         if (cmd == "password") {
+            val pwd = PrivateCredentials.mpdPassword(settings)
             val supplied = args.firstOrNull() ?: ""
             if (pwd.isEmpty() || supplied == pwd) {
                 clientAuth.set(true)
@@ -569,14 +656,14 @@ class MpdServer(private val context: Context) {
         try {
             dispatch(cmd, args, sb, writer)
             if (sb.isNotEmpty()) { writer.write(sb.toString()); writer.flush() }
-            Log.d(TAG, "MPD -> $cmd OK (${sb.length} bytes)")
+            Log.d(TAG, "MPD -> $logCommand OK (${sb.length} bytes)")
         } catch (e: MpdAck) {
-            Log.w(TAG, "MPD -> $cmd ACK ${e.code} ${e.message}")
+            Log.w(TAG, "MPD -> $logCommand ACK ${e.code}")
             throw e
         }
     }
 
-    private fun handleIdle(args: List<String>, writer: BufferedWriter, reader: BufferedReader?) {
+    private fun handleIdle(args: List<String>, writer: BufferedWriter, reader: CommandReader?) {
         val wanted: Set<String> = if (args.isEmpty()) emptySet() else args.flatMap { it.split(" ") }.filter { it.isNotBlank() }.map { it.lowercase() }.toSet()
         val waiter = IdleWaiter(wanted)
         idleWaiters.add(waiter)
@@ -584,60 +671,24 @@ class MpdServer(private val context: Context) {
         // Wait up to IDLE_MAX_MS but wake early if client sends noidle
         var remaining = IDLE_MAX_MS
         val step = 100L
-        var consumedCommand = false
-        while (remaining > 0) {
-            if (waiter.latch.await(step, TimeUnit.MILLISECONDS)) break
-            // Check if client sent noidle
-            if (reader != null) {
+        try {
+            while (remaining > 0 && running) {
+                if (waiter.latch.await(step, TimeUnit.MILLISECONDS)) break
+                remaining -= step
+                if (reader == null || !reader.ready()) continue
+                val line = reader.readLine() ?: throw CloseSignal
+                val cmd = tokenize(line).firstOrNull().orEmpty().lowercase()
+                if (cmd == "noidle") break
+                // Some clients send the next command instead of an explicit noidle.
                 try {
-                    if (reader.ready()) {
-                        // Peek without consuming OK handling: client will send "noidle"
-                        // We need to consume that line here so outer loop doesn't see it as next command
-                        // Mark and read if available
-                        reader.mark(16)
-                        // Use ready + readLine non-blocking check
-                        if (reader.ready()) {
-                            val peek = reader.readLine()
-                            if (peek != null && peek.trim().lowercase() == "noidle") {
-                                idleWaiters.remove(waiter)
-                                break
-                            } else if (peek != null) {
-                                // Unexpected line during idle — a command arrived while
-                                // idling (clients like MALP do this). Dispatch it here;
-                                // the idle events must NOT be written afterwards or the
-                                // client sees "changed:" on top of the command's own
-                                // response and aborts the connection (BUG: "Connection
-                                // reset" in MALP → playlist cleared).
-                                consumedCommand = true
-                                try {
-                                    execLine(peek, writer, reader)
-                                    // execLine never sends the trailing OK itself;
-                                    // do it here (unless the command already sent
-                                    // its own binary response) and flag the outer
-                                    // loop to skip its OK for the idle command.
-                                    if (binaryResponseSent.get() != true) { writer.write("OK\n"); writer.flush() }
-                                    idleConsumedCommand.set(true)
-                                } catch (e: MpdAck) {
-                                    // Surface the error to the client instead of swallowing it (BUG: silent "nothing happens")
-                                    val cmdTok = try { tokenize(peek).firstOrNull() ?: "" } catch (_: Exception) { "" }
-                                    sendAck(writer, 0, cmdTok, e)
-                                    idleConsumedCommand.set(true)
-                                } catch (_: CloseSignal) {
-                                    // Let `close` sent during idle actually close the
-                                    // connection; the generic catch below swallowed it.
-                                    throw CloseSignal
-                                } catch (_: Exception) {}
-                                idleWaiters.remove(waiter)
-                                break
-                            }
-                        }
-                    }
-                } catch (_: Exception) {}
+                    if (cmd == "idle") throw MpdAck(ACK_ARG, "already idle")
+                    execLine(line, writer, reader)
+                    if (binaryResponseSent.get() != true) send(writer, "OK")
+                } catch (e: MpdAck) { sendAck(writer, 0, cmd, e) }
+                idleConsumedCommand.set(true)
+                return
             }
-            remaining -= step
-        }
-        if (idleWaiters.contains(waiter)) idleWaiters.remove(waiter)
-        if (consumedCommand) return
+        } finally { idleWaiters.remove(waiter) }
         val fired = waiter.fired
         for (sub in fired) { writer.write("changed: $sub\n") }
         writer.flush()
@@ -655,7 +706,11 @@ class MpdServer(private val context: Context) {
             "tagtypes" -> SUPPORTED_TAGS.forEach { out.append("tagtype: ").append(it).append('\n') }
             "urlhandlers" -> { out.append("handler: http://\n"); out.append("handler: https://\n") }
             "decoders" -> {}
-            "binarylimit" -> {} // MALP sends this
+            "binarylimit" -> {
+                val size = args.firstOrNull()?.toIntOrNull() ?: throw MpdAck(ACK_ARG, "invalid binary limit")
+                if (size <= 0) throw MpdAck(ACK_ARG, "invalid binary limit")
+                binaryLimit.set(size.coerceAtMost(65536))
+            }
             "getvol" -> out.append("volume: -1\n")
             "partition" -> out.append("partition: default\n")
             "partitions", "listpartitions" -> out.append("partition: default\n")
@@ -865,16 +920,24 @@ class MpdServer(private val context: Context) {
          }
      }
 
+    private val cachedArt = ThreadLocal<Pair<String, ByteArray>>()
+    private val binaryLimit = ThreadLocal<Int>()
+
     private fun handleAlbumArt(args: List<String>, writer: BufferedWriter) {
         if (args.isEmpty()) throw MpdAck(ACK_ARG, "need uri")
         val uri = args[0]
-        val artBytes = getArtworkBytes(uri) ?: throw MpdAck(ACK_NO_EXIST, "no album art")
+        val offset = args.getOrNull(1)?.let { it.toIntOrNull() ?: throw MpdAck(ACK_ARG, "invalid offset") } ?: 0
+        val artBytes = cachedArt.get()?.takeIf { offset > 0 && it.first == uri }?.second
+            ?: getArtworkBytes(uri) ?: throw MpdAck(ACK_NO_EXIST, "no album art")
+        if (offset !in 0..artBytes.size) throw MpdAck(ACK_ARG, "invalid offset")
+        val count = minOf(artBytes.size - offset, binaryLimit.get() ?: 8192)
+        if (offset + count < artBytes.size) cachedArt.set(uri to artBytes) else cachedArt.remove()
 
         writer.flush()
         val sock = clientSocket.get() ?: throw MpdAck(ACK_SYSTEM, "not connected")
         val os = sock.getOutputStream()
-        os.write("size: ${artBytes.size}\nbinary: ${artBytes.size}\n".toByteArray(Charsets.UTF_8))
-        os.write(artBytes)
+        os.write("size: ${artBytes.size}\nbinary: $count\n".toByteArray(Charsets.UTF_8))
+        os.write(artBytes, offset, count)
         os.write("\nOK\n".toByteArray(Charsets.UTF_8))
         os.flush()
         // Mark that this command already emitted its own OK so Client doesn't append another.
@@ -900,7 +963,7 @@ class MpdServer(private val context: Context) {
                     // UI) — ExoPlayer populates it with embedded artwork during playback,
                     // while the static media item's artworkData is usually empty.
                     val art = c.mediaMetadata?.artworkData ?: item.mediaMetadata?.artworkData
-                    if (path == uri && art != null && art.isNotEmpty()) art else null
+                    if (path == uri && art != null && art.size in 1..Artwork.MAX_BYTES) art else null
                 }
             }
             if (current != null && current.isNotEmpty()) return current
@@ -916,7 +979,7 @@ class MpdServer(private val context: Context) {
             if (artUri.trim().startsWith("smb://") || artUri.trim().startsWith("/smb://")) {
                 // Percent-escapes arrive from clients and from our own lsinfo output;
                 // jcifs does not decode them, so decode before the lookup.
-                val trackUri = enrichSmbUri(decSmbUri(artUri.trim().removePrefix("/")))
+                val trackUri = decSmbUri(artUri.trim().removePrefix("/"))
                 try {
                     val trackFile = SmbFile(trackUri, SmbContext.getContextForUri(trackUri))
                     if (trackFile.exists() && !trackFile.isDirectory()) {
@@ -925,13 +988,13 @@ class MpdServer(private val context: Context) {
                         for (name in artNames) {
                             val artFile = SmbFile(trackFile.parent!! + "/" + name, SmbContext.getContextForUri(trackUri))
                             if (artFile.exists() && artFile.isFile) {
-                                val bytes = artFile.inputStream.use { it.readBytes() }
-                                if (bytes.isNotEmpty()) return bytes
+                                val bytes = artFile.inputStream.use { Artwork.read(it) }
+                                if (bytes != null && bytes.isNotEmpty()) return bytes
                             }
                         }
                     }
                 } catch (e: Exception) {
-                    Log.w(TAG, "No SMB folder art for ${sanitizeSmbUri(trackUri)}: ${e.message}")
+                    Log.w(TAG, "No SMB folder art for ${sanitizeSmbUri(trackUri)}: ${e.javaClass.simpleName}")
                 }
             } else {
             val file = resolveLocalPath(artUri)
@@ -946,8 +1009,8 @@ class MpdServer(private val context: Context) {
                     for (name in artNames) {
                         val artFile = java.io.File(parent, name)
                         if (artFile.exists()) {
-                            val bytes = artFile.readBytes()
-                            if (bytes.isNotEmpty()) return bytes
+                            val bytes = artFile.inputStream().use { Artwork.read(it) }
+                            if (bytes != null && bytes.isNotEmpty()) return bytes
                         }
                     }
                 }
@@ -961,7 +1024,7 @@ class MpdServer(private val context: Context) {
             }
             }
         } catch (e: Exception) {
-            Log.e(TAG, "Error getting artwork for $uri", e)
+            Log.e(TAG, "Error getting artwork: ${e.javaClass.simpleName}")
         }
 
         // 4. Online fallback (mirrors the player's own UI) — for files/streams
@@ -1059,7 +1122,7 @@ class MpdServer(private val context: Context) {
             }
             null
         } catch (e: Exception) {
-            Log.d(TAG, "Online artwork lookup failed: ${e.message}")
+            Log.d(TAG, "Online artwork lookup failed: ${e.javaClass.simpleName}")
             null
         }
     }
@@ -1086,10 +1149,10 @@ class MpdServer(private val context: Context) {
                 .header("Accept", "application/json")
                 .build()
             artHttpClient.newCall(req).execute().use { resp ->
-                if (resp.isSuccessful) resp.body?.string() else null
+                if (resp.isSuccessful) resp.body?.byteStream()?.let { Artwork.read(it, 256 * 1024)?.decodeToString() } else null
             }
         } catch (e: Exception) {
-            Log.d(TAG, "HTTP GET failed: $url ${e.message}")
+            Log.d(TAG, "Artwork HTTP GET failed: ${e.javaClass.simpleName}")
             null
         }
     }
@@ -1100,10 +1163,10 @@ class MpdServer(private val context: Context) {
                 .header("User-Agent", "BitperfectPlayer/2.3 (https://github.com/antoxa78/BitperfectPlayer)")
                 .build()
             artHttpClient.newCall(req).execute().use { resp ->
-                if (resp.isSuccessful) resp.body?.bytes() else null
+                if (resp.isSuccessful) resp.body?.byteStream()?.let { Artwork.read(it) } else null
             }
         } catch (e: Exception) {
-            Log.d(TAG, "HTTP GET bytes failed: $url ${e.message}")
+            Log.d(TAG, "Artwork HTTP GET bytes failed: ${e.javaClass.simpleName}")
             null
         }
     }
@@ -1416,7 +1479,7 @@ class MpdServer(private val context: Context) {
 
     // ── SMB share browsing (virtual smb:// roots) ─────────────────────────
 
-    private fun isSmbPath(p: String): Boolean = p.trim().startsWith("smb://") || p.trim().startsWith("/smb://")
+    private fun isSmbPath(p: String): Boolean = SmbUris.isSmb(p.trim())
 
     /**
      * Decodes percent-escapes in an incoming smb:// URI. jcifs does not do this
@@ -1431,65 +1494,17 @@ class MpdServer(private val context: Context) {
      * clients instead of a readable path.
      */
     private fun decSmbUri(raw: String): String {
-        val u = raw.trim()
-        return try { Uri.decode(u) } catch (e: Exception) { u }
+        return SmbUris.decodeMpdPath(raw.trim())
     }
-
-    /**
-     * Attaches the credentials configured for [uri]'s host/share (from the
-     * "SmbShares" prefs) when the URI carries none. Credentials are never emitted
-     * to MPD clients, so a URI that comes back from `lsinfo`/`playlistinfo` is
-     * enriched here for jcifs before any I/O happens.
-     */
-    private fun enrichSmbUri(uri: String): String {
-        val bare = uri.trim().removePrefix("/")
-        if (!isSmbPath(bare)) return bare
-        return try {
-            val parsed = bare.toUri()
-            if (parsed.userInfo != null) return bare
-            val host = parsed.host ?: return bare
-            val share = parsed.pathSegments?.firstOrNull()?.takeIf { it.isNotBlank() } ?: return bare
-            val cred = findSmbCredentials(host, share) ?: return bare
-            "smb://${Uri.encode(cred.first)}:${Uri.encode(cred.second)}@" + bare.removePrefix("smb://")
-        } catch (_: Exception) { bare }
-    }
-
-    /** Configured user/password for [host] + [share], or null for guest shares. */
-    private fun findSmbCredentials(host: String, share: String): Pair<String, String>? = try {
-        val prefs = appContext.getSharedPreferences("SmbShares", Context.MODE_PRIVATE)
-        val arr = JSONArray(prefs.getString("shares", "[]") ?: "[]")
-        var found: Pair<String, String>? = null
-        for (i in 0 until arr.length()) {
-            val obj = arr.optJSONObject(i) ?: continue
-            if (!obj.optString("ip").trim().equals(host, ignoreCase = true)) continue
-            if (!obj.optString("share").trim().equals(share, ignoreCase = true)) continue
-            val user = obj.optString("user").trim()
-            if (user.isEmpty()) continue
-            found = user to obj.optString("pass")
-            break
-        }
-        found
-    } catch (_: Exception) { null }
 
     /** Strips `user:pass@` from an smb:// URI before it is sent to a client. */
-    private fun sanitizeSmbUri(uri: String): String {
-        if (!isSmbPath(uri)) return uri.trim()
-        val trimmed = uri.trim()
-        val prefix = if (trimmed.startsWith("/smb://")) "/smb://" else "smb://"
-        val body = trimmed.substringAfter("smb://")
-        val at = body.indexOf('@')
-        if (at < 0) return trimmed
-        // Only an '@' in the authority (before the first '/') is userinfo.
-        val slash = body.indexOf('/')
-        if (slash in 0..at) return trimmed
-        return prefix + body.substring(at + 1)
-    }
+    private fun sanitizeSmbUri(uri: String): String = SmbUris.publicPath(uri)
 
     /**
      * Loads the player's configured network shares from the "SmbShares" prefs
      * (the same store MainFragment uses) and returns each as a credential-free
      * smb:// root URI, e.g. smb://ip/share/. Credentials never leave the server;
-     * [enrichSmbUri] re-attaches them when a client sends the URI back.
+     * [SmbContext] resolves the login when a client sends the URI back.
      */
     private fun smbShareRoots(): List<String> {
         val roots = ArrayList<String>()
@@ -1503,12 +1518,10 @@ class MpdServer(private val context: Context) {
                 val share = obj.optString("share").trim()
                 if (ip.isEmpty() || share.isEmpty()) continue
                 val encShare = Uri.encode(share)
-                // Emit credential-free roots: credentials stay server-side and are
-                // re-attached by enrichSmbUri() when a client sends the URI back.
                 roots.add("smb://$ip/$encShare/")
             }
         } catch (e: Exception) {
-            Log.w(TAG, "Failed to load SMB share roots", e)
+            Log.w(TAG, "Failed to load SMB share roots: ${e.javaClass.simpleName}")
         }
         return roots
     }
@@ -1520,7 +1533,7 @@ class MpdServer(private val context: Context) {
             // sends "smb://host/share" not "smb://host/share/"), which would make
             // child paths lose the share ("smb://host/child"). Re-add it so the
             // emitted child URIs keep the full "smb://host/share/child" prefix.
-            val dirUri = enrichSmbUri(mpdUri.trim()).let { if (it.endsWith("/")) it else "$it/" }
+            val dirUri = mpdUri.let { if (it.endsWith("/")) it else "$it/" }
             val dir = SmbFile(dirUri, SmbContext.getContextForUri(dirUri))
             if (!dir.exists() || !dir.isDirectory) throw MpdAck(ACK_NO_EXIST, "No such directory")
             val children = try { dir.listFiles() } catch (e: Exception) { null } ?: throw MpdAck(ACK_NO_EXIST, "No such directory")
@@ -1547,7 +1560,7 @@ class MpdServer(private val context: Context) {
             // jcifs-ng throws here (e.g. "The network name cannot be found.") for
             // unreachable/invalid shares. Surface it as a normal MPD ACK so the
             // client sees the error instead of the connection being dropped.
-            throw MpdAck(ACK_NO_EXIST, e.message ?: "No such directory")
+            throw MpdAck(ACK_NO_EXIST, "Cannot access SMB directory: ${e.javaClass.simpleName}")
         }
     }
 
@@ -1805,9 +1818,9 @@ class MpdServer(private val context: Context) {
         // smb:// URIs from the `playlist:` lines that writeSmbLsInfo emits, and the
         // protocol says those are loaded with `load` (replace queue), not `add`.
         if (isSmbPath(name)) {
-            val uri = enrichSmbUri(decSmbUri(name.trim().removePrefix("/")))
+            val uri = decSmbUri(name.trim().removePrefix("/"))
             val file = try { SmbFile(uri, SmbContext.getContextForUri(uri)) }
-                catch (e: Exception) { throw MpdAck(ACK_NO_EXIST, e.message ?: "No such playlist") }
+                catch (e: Exception) { throw MpdAck(ACK_NO_EXIST, "Cannot open SMB playlist: ${e.javaClass.simpleName}") }
             if (!file.exists() || !file.isFile() || !PlaylistParser.isPlaylistName(file.name)) {
                 throw MpdAck(ACK_NO_EXIST, "No such playlist")
             }
@@ -1828,7 +1841,7 @@ class MpdServer(private val context: Context) {
         file.getInputStream().use { PlaylistParser.parsePlaylistStream(file.name, it, file.parent) }
             .let(::filterLocalItems)
     } catch (e: Exception) {
-        Log.w(TAG, "SMB playlist parse failed: ${sanitizeSmbUri(file.path)}", e)
+        Log.w(TAG, "SMB playlist parse failed: ${sanitizeSmbUri(file.path)} (${e.javaClass.simpleName})")
         emptyList()
     }
 
@@ -1840,8 +1853,7 @@ class MpdServer(private val context: Context) {
             append("#EXTM3U\n")
             for (uri in items) {
                 // store absolute path for file:// uris; never persist SMB credentials
-                val line = if (uri.startsWith("file://")) Uri.decode(uri.removePrefix("file://")) else sanitizeSmbUri(uri)
-                append(line).append('\n')
+                append(mpdPath(uri)).append('\n')
             }
         })
         invalidatePlaylistCache()
@@ -1852,7 +1864,7 @@ class MpdServer(private val context: Context) {
     private fun expandUri(mpdUri: String): List<MediaItem> {
         val u = mpdUri.trim()
         if (u.startsWith("http://") || u.startsWith("https://")) return listOf(streamItem(u))
-        if (u.startsWith("smb://") || u.startsWith("/smb://")) return expandSmbUri(decSmbUri(u.removePrefix("/")))
+        if (isSmbPath(u)) return expandSmbUri(decSmbUri(u.removePrefix("/")))
         if (u.startsWith("content://")) return listOf(genericItem(u))
         // try stored playlist name first
         findPlaylist(u)?.let { return parsePlaylistFile(it) }
@@ -1898,7 +1910,7 @@ class MpdServer(private val context: Context) {
             SacdSupport.buildTrackMediaItems(access, SacdSupport.AREA_STEREO, null, smbFile.path)
                 .getOrDefault(emptyList())
         } catch (e: Exception) {
-            Log.w(TAG, "SACD ISO expand failed: ${sanitizeSmbUri(smbFile.path)}", e)
+            Log.w(TAG, "SACD ISO expand failed: ${sanitizeSmbUri(smbFile.path)} (${e.javaClass.simpleName})")
             emptyList()
         } finally {
             access.close()
@@ -1908,13 +1920,11 @@ class MpdServer(private val context: Context) {
     /**
      * Expands an smb:// URI into playable MediaItems. A directory is enumerated
      * recursively (exactly like the player's own "add to playlist" UI); a single
-     * audio file becomes one item. Each MediaItem keeps the full smb:// URI with
-     * embedded credentials so ExoPlayer's SmbDataSource can authenticate.
+     * audio file becomes one item. SmbDataSource resolves saved share logins at open.
      */
     private fun expandSmbUri(smbUri: String): List<MediaItem> {
         try {
-            val trimmed = enrichSmbUri(smbUri)
-            val file = SmbFile(trimmed, SmbContext.getContextForUri(trimmed))
+            val file = SmbFile(smbUri, SmbContext.getContextForUri(smbUri))
             if (!file.exists()) throw MpdAck(ACK_NO_EXIST, "No such file or directory")
             if (!file.isDirectory()) {
                 if (file.name.lowercase().endsWith(".iso")) return expandSacdIsoSmb(file)
@@ -1928,7 +1938,7 @@ class MpdServer(private val context: Context) {
             // keep the full share prefix (smb://host/share/child), not just
             // smb://host/child. The remote often sends the directory URI without
             // the trailing slash.
-            val dirUri = if (trimmed.endsWith("/")) trimmed else "$trimmed/"
+            val dirUri = if (smbUri.endsWith("/")) smbUri else "$smbUri/"
             val out = mutableListOf<MediaItem>()
             fun walk(d: SmbFile) {
                 val kids = try { d.listFiles()?.sortedWith(compareBy({ !it.isDirectory() }, { it.name.lowercase() })) } catch (e: Exception) { null } ?: return
@@ -1947,7 +1957,7 @@ class MpdServer(private val context: Context) {
             // jcifs-ng throws here (e.g. "The network name cannot be found.") for
             // unreachable/invalid shares. Surface it as a normal MPD ACK so the
             // client sees the error instead of the connection being dropped.
-            throw MpdAck(ACK_NO_EXIST, e.message ?: "No such file or directory")
+            throw MpdAck(ACK_NO_EXIST, "Cannot access SMB path: ${e.javaClass.simpleName}")
         }
     }
 
@@ -1987,14 +1997,7 @@ class MpdServer(private val context: Context) {
 
     private fun mpdPath(mediaId: String): String = when {
         mediaId.startsWith("file://") -> Uri.decode(mediaId.removePrefix("file://"))
-        mediaId.startsWith("sacd:") -> {
-            // Keep the sacd: track identity but strip credentials from the source
-            // URI embedded in the mediaId.
-            val smbAt = mediaId.indexOf("smb://")
-            if (smbAt < 0) mediaId else mediaId.substring(0, smbAt) + sanitizeSmbUri(mediaId.substring(smbAt))
-        }
-        isSmbPath(mediaId) -> sanitizeSmbUri(mediaId)
-        else -> mediaId
+        else -> sanitizeSmbUri(mediaId)
     }
 
     private fun iso8601(ms: Long): String {
@@ -2169,7 +2172,27 @@ class MpdServer(private val context: Context) {
     private fun parseM3uFile(f: File): List<MediaItem> {
         val roots = storageRootPaths()
         val out = mutableListOf<MediaItem>()
+        var albumUri: String? = null
+        var albumTracks: List<MediaItem> = emptyList()
         for (entry in parseM3uEntries(f)) {
+            val track = SacdSupport.parseTrackInfo(entry.raw)
+            if (track != null) {
+                // Obtain rate, area and duration from the disc, not an external playlist.
+                // Consecutive tracks from the same ISO need only one TOC read.
+                if (track.srcUri != albumUri) {
+                    albumUri = track.srcUri
+                    albumTracks = storedSacdTracks(track.srcUri, roots)
+                }
+                albumTracks.getOrNull(track.track)?.takeIf {
+                    SacdSupport.parseTrackInfo(it.mediaId)?.area == track.area
+                }?.let(out::add)
+                continue
+            }
+            if (isSmbPath(entry.path)) {
+                val uri = entry.path.removePrefix("/")
+                if (MpdLibrary.isAudioFile(uri.substringAfterLast('/'))) out.add(genericItem(uri))
+                continue
+            }
             val file = File(entry.path)
             if (file.isFile && MpdLibrary.isAudioFile(file.name) && isUnderRoots(canonicalPath(file), roots)) {
                 val lib = library.lookup(file.absolutePath)
@@ -2177,6 +2200,21 @@ class MpdServer(private val context: Context) {
             } else if (entry.path.startsWith("http")) out.add(streamItem(entry.path, entry.title))
         }
         return out
+    }
+
+    private fun storedSacdTracks(uri: String, roots: List<String>): List<MediaItem> {
+        if (!SacdSupport.isIsoName(uri)) return emptyList()
+        if (isSmbPath(uri)) {
+            val path = uri.removePrefix("/")
+            return try {
+                expandSacdIsoSmb(SmbFile(path, SmbContext.getContextForUri(path)))
+            } catch (_: Exception) { emptyList() }
+        }
+        val path = if (uri.startsWith("file://")) uri.toUri().path ?: return emptyList() else uri
+        val file = File(path)
+        return if (file.isAbsolute && isUnderRoots(canonicalPath(file), roots) && file.isFile) {
+            expandSacdIsoLocal(file)
+        } else emptyList()
     }
 
     private fun parsePlsFile(f: File): List<MediaItem> {

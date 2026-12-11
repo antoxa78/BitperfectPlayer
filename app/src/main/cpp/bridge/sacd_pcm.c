@@ -1112,7 +1112,13 @@ static void frame_read_cb(scarletbook_handle_t *handle, uint8_t *frame_data,
         int err = r->error;
         if (!err) r->dst_submitted++;
         pthread_mutex_unlock(&r->fifo_mtx);
-        if (!err) dst_decoder_decode(r->dst_dec, frame_data, frame_size);
+        if (!err && dst_decoder_decode(r->dst_dec, frame_data, frame_size) != 0) {
+            pthread_mutex_lock(&r->fifo_mtx);
+            --r->dst_submitted;
+            r->error = -1;
+            pthread_cond_broadcast(&r->fifo_cv);
+            pthread_mutex_unlock(&r->fifo_mtx);
+        }
     } else {
         pthread_mutex_lock(&r->fifo_mtx);
         if (!r->error) consume_dsd_frame_locked(r, frame_data, frame_size);

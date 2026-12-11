@@ -76,9 +76,7 @@ class BitPerfectManager(private val context: Context) {
     ): Boolean {
         // null = no verdict for this track (pre-Android 14, no USB device, stale call):
         // keep the previous one rather than claim "resampled".
-        val verdict = updateAudioTrackInternal(config, outputDevice)
-        if (verdict != null) lastTrackBitPerfect = verdict
-        return verdict == true
+        return updateAudioTrackInternal(config, outputDevice) == true
     }
 
     private fun updateAudioTrackInternal(
@@ -121,6 +119,7 @@ class BitPerfectManager(private val context: Context) {
             }
             appliedDevice = usbDeviceInfo
             appliedVersion = myVersion
+            lastTrackBitPerfect = bitPerfect
             bitPerfect
         }
     }
@@ -190,10 +189,14 @@ class BitPerfectManager(private val context: Context) {
 
         if (bitPerfectAttr != null) {
             return try {
-                audioManager.setPreferredMixerAttributes(mediaAttr, device, bitPerfectAttr)
-                Log.i(TAG, "SUCCESS: Set BIT_PERFECT mixer for ${device.productName} " +
-                        "(${outputFormat.sampleRate}Hz, ${outputFormat.channelCount}ch, encoding=${outputFormat.encoding})")
-                true
+                val accepted = audioManager.setPreferredMixerAttributes(mediaAttr, device, bitPerfectAttr)
+                if (accepted) {
+                    Log.i(TAG, "Set BIT_PERFECT mixer for ${device.productName}: ${formatText(outputFormat)}")
+                } else {
+                    Log.w(TAG, "BIT_PERFECT mixer rejected for ${device.productName}: ${formatText(outputFormat)}")
+                    clearPreferredMixerAttributesLocked(device)
+                }
+                accepted
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to set preferred mixer attributes", e)
                 false

@@ -59,7 +59,6 @@ Changes:
 
 #include <stdio.h>
 #include <stdlib.h>
-#include <stdarg.h>
 #include <string.h>
 #include "dst_init.h"
 #include "ccp_calc.h"
@@ -70,178 +69,80 @@ Changes:
 /*       STATIC FUNCTION IMPLEMENTATIONS                                      */
 /*============================================================================*/
 
-/* General function for allocating memory for array of any type */
-static void *MemoryAllocate(int NrOfElements, int SizeOfElement) 
+/* Decoder matrices have two dimensions of known, bounded size. Keep the row
+ * pointers and their data together so partial initialization needs only free(). */
+static void *allocate_matrix(size_t rows, size_t columns, size_t element_size)
 {
-  void *Array;
-  if ((Array = malloc(NrOfElements * SizeOfElement)) == NULL)
-  {
-    fprintf(stderr,"ERROR: not enough memory available!\n\n");
-  }
-  return Array;
+  size_t stride = columns * element_size;
+  void **table = malloc(rows * (sizeof(*table) + stride));
+  if (!table) return NULL;
+  unsigned char *data = (unsigned char *)(table + rows);
+  for (size_t i = 0; i < rows; ++i) table[i] = data + i * stride;
+  return table;
 }
-
-static void MemoryFree(void *Array) 
-{
-  free(Array);
-}
-
-/* General function for allocating memory for array of any type */
-static void *AllocateArray(int Dim, int ElementSize, ...) 
-{
-  void     ***A;   /* stores a pointer to the start of the allocated block for */
-                   /* each dimension  */
-  void     *AA;    /* contains the start of the allocated nD-array */
-  va_list  ap;     /* argument pointer in the variable length list */
-  int      i;      /* */
-  int      j;      /* */
-  int      n;      /* number of entries that are to allocated for a block  */
-  int      *Size;  /* Size (in number of entries) for each dimension       */
-
-  /* Retrieve sizes for the different dimensions from the variable arg. list. */
-  Size = MemoryAllocate(Dim, sizeof(*Size));
-  va_start(ap, ElementSize);
-  for (i = 0; i < Dim; i++)
-  {
-    Size[i] = va_arg(ap, int);
-  }
-  va_end(ap);
-  A = MemoryAllocate(Dim, sizeof(**A));
-  /* Allocate for each dimension a contiguous block of memory. */
-  for (n = 1, i = 0; i < Dim - 1; i++) 
-  {
-    n *= Size[i];
-    A[i] = MemoryAllocate(n, sizeof(void*));
-  }
-  n *= Size[i];
-  A[i] = MemoryAllocate(n, ElementSize);
-  /* Set pointers for each dimension to the correct entries of its lower dim.*/
-  for (n = 1, i = 0; i < Dim - 1; i++) 
-  {
-    n *= Size[i];
-    for (j = 0; j < n; j++)
-    {
-      /* A[i][j] = &A[i+1][j * Size[i+1]]; */
-      A[i][j] = &((char *)A[i+1])[j * Size[i+1] * ElementSize];
-    }
-  }
-  AA = A[0];
-  MemoryFree(A);
-  MemoryFree(Size);
-  return AA;
-}
-
-/***************************************************************************/
-/*                                                                         */
-/* name     : AllocateSChar2D                                              */
-/*                                                                         */
-/* function : Function for allocating memory for a 2D signed char array    */
-/*                                                                         */
-/* pre      : Rows, Cols                                                   */
-/*                                                                         */
-/* post     : Pointer to the allocated memory                              */
-/*                                                                         */
-/***************************************************************************/
-/*
-static signed char **AllocateSChar2D(int Rows, int Cols)
-{
-  signed char    **Array;
-  int            r;
-
-  if ((Array = MemoryAllocate(Rows, sizeof(*Array))) == NULL)
-  {
-    fprintf(stderr,"ERROR: not enough memory available!\n\n");
-  }
-
-  if ((Array[0] = MemoryAllocate(Rows * Cols, sizeof(**Array))) == NULL)
-  {
-    fprintf(stderr,"ERROR: not enough memory available!\n\n");
-  }
-
-  for (r = 1; r < Rows; r++)
-  {
-    Array[r] = Array[r - 1] + Cols;
-  }
-
-  return Array;
-}
-*/
-
-/* Function for allocating memory for a 2D unsigned char array */
-/*
-static unsigned char **AllocateUChar2D (int Rows, int Cols) 
-{
-  unsigned char  **Array;
-  int            r;
-
-  if ((Array = MemoryAllocate(Rows, sizeof(*Array))) == NULL) 
-  {
-    fprintf(stderr,"ERROR: not enough memory available!\n\n");
-  }
-  if ((Array[0] = MemoryAllocate(Rows * Cols, sizeof(**Array))) == NULL)
-  {
-    fprintf(stderr,"ERROR: not enough memory available!\n\n");
-  }
-  for (r = 1; r < Rows; r++) 
-  {
-    Array[r] = Array[r - 1] + Cols;
-  }
-  return Array;
-}
-*/
 
 /* Release memory for all dynamic variables of the decoder.*/
 static void FreeDecMemory (ebunch * D) 
 {
-  MemoryFree(D->FrameHdr.ICoefA[0]);
-  MemoryFree(D->FrameHdr.ICoefA);
+  free(D->FrameHdr.ICoefA);
 
-  MemoryFree(D->StrFilter.m[0]);
-  MemoryFree(D->StrFilter.m);
-  MemoryFree(D->StrFilter.Data[0]);
-  MemoryFree(D->StrFilter.Data);
-  MemoryFree(D->StrFilter.CPredOrder);
-  MemoryFree(D->StrFilter.CPredCoef[0]);
-  MemoryFree(D->StrFilter.CPredCoef);
-  MemoryFree(D->StrFilter.Coded);
-  MemoryFree(D->StrFilter.BestMethod);
-  MemoryFree(D->StrFilter.DataLen);
-  MemoryFree(D->StrPtable.m[0]);
-  MemoryFree(D->StrPtable.m);
-  MemoryFree(D->StrPtable.Data[0]);
-  MemoryFree(D->StrPtable.Data);
-  MemoryFree(D->StrPtable.CPredOrder);
-  MemoryFree(D->StrPtable.CPredCoef[0]);
-  MemoryFree(D->StrPtable.CPredCoef);
-  MemoryFree(D->StrPtable.Coded);
-  MemoryFree(D->StrPtable.BestMethod);
-  MemoryFree(D->StrPtable.DataLen);
-  MemoryFree(D->P_one[0]);
-  MemoryFree(D->P_one);
-  MemoryFree(D->AData);
+  free(D->StrFilter.m);
+  free(D->StrFilter.Data);
+  free(D->StrFilter.CPredOrder);
+  free(D->StrFilter.CPredCoef);
+  free(D->StrFilter.Coded);
+  free(D->StrFilter.BestMethod);
+  free(D->StrFilter.DataLen);
+  free(D->StrPtable.m);
+  free(D->StrPtable.Data);
+  free(D->StrPtable.CPredOrder);
+  free(D->StrPtable.CPredCoef);
+  free(D->StrPtable.Coded);
+  free(D->StrPtable.BestMethod);
+  free(D->StrPtable.DataLen);
+  free(D->P_one);
+  free(D->AData);
 }
 
 /* Allocate memory for all dynamic variables of the decoder. */
-static void AllocateDecMemory (ebunch * D)
+static int AllocateDecMemory (ebunch * D)
 {
-  D->FrameHdr.ICoefA = AllocateArray(2,sizeof(**D->FrameHdr.ICoefA),D->FrameHdr.MaxNrOfFilters, (1<<SIZE_CODEDPREDORDER));
+  D->FrameHdr.ICoefA = allocate_matrix(D->FrameHdr.MaxNrOfFilters, (1<<SIZE_CODEDPREDORDER), sizeof(**D->FrameHdr.ICoefA));
+  if (!D->FrameHdr.ICoefA) return -1;
 
-  D->StrFilter.Coded = MemoryAllocate(D->FrameHdr.MaxNrOfFilters, sizeof(*D->StrFilter.Coded));
-  D->StrFilter.BestMethod = MemoryAllocate(D->FrameHdr.MaxNrOfFilters, sizeof(*D->StrFilter.BestMethod));
-  D->StrFilter.m = AllocateArray(2, sizeof(**D->StrFilter.m), D->FrameHdr.MaxNrOfFilters, NROFFRICEMETHODS);
-  D->StrFilter.Data = AllocateArray(2, sizeof(**D->StrFilter.Data), D->FrameHdr.MaxNrOfFilters, (1<<SIZE_CODEDPREDORDER) * SIZE_PREDCOEF);
-  D->StrFilter.DataLen = MemoryAllocate(D->FrameHdr.MaxNrOfFilters, sizeof(*D->StrFilter.DataLen));
-  D->StrFilter.CPredOrder = MemoryAllocate(NROFFRICEMETHODS, sizeof(*D->StrFilter.CPredOrder));
-  D->StrFilter.CPredCoef = AllocateArray(2, sizeof(**D->StrFilter.CPredCoef), NROFFRICEMETHODS, MAXCPREDORDER);
-  D->StrPtable.Coded = MemoryAllocate(D->FrameHdr.MaxNrOfPtables, sizeof(*D->StrPtable.Coded));
-  D->StrPtable.BestMethod = MemoryAllocate(D->FrameHdr.MaxNrOfPtables, sizeof(*D->StrPtable.BestMethod));
-  D->StrPtable.m  = AllocateArray(2, sizeof(**D->StrPtable.m), D->FrameHdr.MaxNrOfPtables, NROFPRICEMETHODS);
-  D->StrPtable.Data = AllocateArray(2, sizeof(**D->StrPtable.Data), D->FrameHdr.MaxNrOfPtables, AC_BITS * AC_HISMAX);
-  D->StrPtable.DataLen = MemoryAllocate(D->FrameHdr.MaxNrOfPtables, sizeof(*D->StrPtable.DataLen));
-  D->StrPtable.CPredOrder = MemoryAllocate(NROFPRICEMETHODS, sizeof(*D->StrPtable.CPredOrder));
-  D->StrPtable.CPredCoef = AllocateArray(2, sizeof(**D->StrPtable.CPredCoef), NROFPRICEMETHODS, MAXCPREDORDER);
-  D->P_one = AllocateArray(2, sizeof(**D->P_one), D->FrameHdr.MaxNrOfPtables, AC_HISMAX);
-  D->AData = MemoryAllocate(D->FrameHdr.BitStreamLen,  sizeof(*D->AData));
+  D->StrFilter.Coded = calloc(D->FrameHdr.MaxNrOfFilters, sizeof(*D->StrFilter.Coded));
+  if (!D->StrFilter.Coded) return -1;
+  D->StrFilter.BestMethod = calloc(D->FrameHdr.MaxNrOfFilters, sizeof(*D->StrFilter.BestMethod));
+  if (!D->StrFilter.BestMethod) return -1;
+  D->StrFilter.m = allocate_matrix(D->FrameHdr.MaxNrOfFilters, NROFFRICEMETHODS, sizeof(**D->StrFilter.m));
+  if (!D->StrFilter.m) return -1;
+  D->StrFilter.Data = allocate_matrix(D->FrameHdr.MaxNrOfFilters, (1<<SIZE_CODEDPREDORDER) * SIZE_PREDCOEF, sizeof(**D->StrFilter.Data));
+  if (!D->StrFilter.Data) return -1;
+  D->StrFilter.DataLen = calloc(D->FrameHdr.MaxNrOfFilters, sizeof(*D->StrFilter.DataLen));
+  if (!D->StrFilter.DataLen) return -1;
+  D->StrFilter.CPredOrder = calloc(NROFFRICEMETHODS, sizeof(*D->StrFilter.CPredOrder));
+  if (!D->StrFilter.CPredOrder) return -1;
+  D->StrFilter.CPredCoef = allocate_matrix(NROFFRICEMETHODS, MAXCPREDORDER, sizeof(**D->StrFilter.CPredCoef));
+  if (!D->StrFilter.CPredCoef) return -1;
+  D->StrPtable.Coded = calloc(D->FrameHdr.MaxNrOfPtables, sizeof(*D->StrPtable.Coded));
+  if (!D->StrPtable.Coded) return -1;
+  D->StrPtable.BestMethod = calloc(D->FrameHdr.MaxNrOfPtables, sizeof(*D->StrPtable.BestMethod));
+  if (!D->StrPtable.BestMethod) return -1;
+  D->StrPtable.m  = allocate_matrix(D->FrameHdr.MaxNrOfPtables, NROFPRICEMETHODS, sizeof(**D->StrPtable.m));
+  if (!D->StrPtable.m) return -1;
+  D->StrPtable.Data = allocate_matrix(D->FrameHdr.MaxNrOfPtables, AC_BITS * AC_HISMAX, sizeof(**D->StrPtable.Data));
+  if (!D->StrPtable.Data) return -1;
+  D->StrPtable.DataLen = calloc(D->FrameHdr.MaxNrOfPtables, sizeof(*D->StrPtable.DataLen));
+  if (!D->StrPtable.DataLen) return -1;
+  D->StrPtable.CPredOrder = calloc(NROFPRICEMETHODS, sizeof(*D->StrPtable.CPredOrder));
+  if (!D->StrPtable.CPredOrder) return -1;
+  D->StrPtable.CPredCoef = allocate_matrix(NROFPRICEMETHODS, MAXCPREDORDER, sizeof(**D->StrPtable.CPredCoef));
+  if (!D->StrPtable.CPredCoef) return -1;
+  D->P_one = allocate_matrix(D->FrameHdr.MaxNrOfPtables, AC_HISMAX, sizeof(**D->P_one));
+  if (!D->P_one) return -1;
+  D->AData = calloc(D->FrameHdr.BitStreamLen,  sizeof(*D->AData));
+  if (!D->AData) return -1;
+  return 0;
 }
 
 /***************************************************************************/
@@ -275,6 +176,8 @@ int DST_InitDecoder(ebunch * D, int NrOfChannels, int SampleRate)
 
   memset(D, 0, sizeof(ebunch));
 
+  if (NrOfChannels < 1 || NrOfChannels > MAX_CHANNELS ||
+      (SampleRate != 64 && SampleRate != 128 && SampleRate != 256)) return -1;
   D->FrameHdr.NrOfChannels   = NrOfChannels;
   /*  64FS =>  4704 */
   /* 128FS =>  9408 */
@@ -290,10 +193,7 @@ int DST_InitDecoder(ebunch * D, int NrOfChannels, int SampleRate)
   D->StrFilter.TableType = FILTER;
   D->StrPtable.TableType = PTABLE;
 
-  if (retval==0) 
-  {
-    AllocateDecMemory(D);
-  }
+  retval = AllocateDecMemory(D);
 
   if (retval==0) 
   {
@@ -304,7 +204,8 @@ int DST_InitDecoder(ebunch * D, int NrOfChannels, int SampleRate)
     retval = CCP_CalcInit(&D->StrPtable);
   }
 
-  return(retval);
+  if (retval != 0) FreeDecMemory(D);
+  return retval;
 }
 
 /***************************************************************************/

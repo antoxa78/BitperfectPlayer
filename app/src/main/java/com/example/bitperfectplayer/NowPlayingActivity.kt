@@ -3,7 +3,6 @@ package com.example.bitperfectplayer
 import android.content.ComponentName
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
@@ -77,6 +76,10 @@ class NowPlayingActivity : BaseActivity() {
 
     // Album art: track last fetched key to avoid redundant network requests
     private var lastArtKey: String = ""
+    private val artWorker = java.util.concurrent.ThreadPoolExecutor(1, 1, 0L, TimeUnit.SECONDS,
+        java.util.concurrent.ArrayBlockingQueue(1))
+    private var artJob: java.util.concurrent.Future<*>? = null
+    private var visible = false
     private var lastIcyInfo: IcyStreamInfo? = null
     private val artHttpClient by lazy {
         OkHttpClient.Builder()
@@ -135,6 +138,22 @@ class NowPlayingActivity : BaseActivity() {
         }, MoreExecutors.directExecutor())
     }
 
+    override fun onStart() {
+        super.onStart()
+        visible = true
+        if (mediaController != null) updateUI()
+        startProgressUpdate()
+    }
+
+    override fun onStop() {
+        visible = false
+        progressUpdateRunnable?.let(handler::removeCallbacks)
+        artJob?.cancel(true)
+        artHttpClient.dispatcher.cancelAll()
+        lastArtKey = ""
+        super.onStop()
+    }
+
     override fun onResume() {
         super.onResume()
         // Coming back with nothing focused (e.g. after the playlist/info dialogs or
@@ -161,6 +180,7 @@ class NowPlayingActivity : BaseActivity() {
     }
 
     override fun onDestroy() {
+        artWorker.shutdownNow()
         handler.removeCallbacksAndMessages(null)
         // Remove the player listener before releasing the controller so it cannot
         // fire on a released MediaController (BUG-11, BUG-12).
@@ -685,6 +705,7 @@ class NowPlayingActivity : BaseActivity() {
 
     @OptIn(UnstableApi::class)
     private fun updateUI() {
+        if (!visible) return
         val controller = mediaController ?: return
 
         applyColorTheme()
@@ -836,43 +857,34 @@ class NowPlayingActivity : BaseActivity() {
      *  5. Fallback: ic_audio icon tinted with theme color
      */
     private fun loadAlbumArt(uri: String, artist: String, album: String?, track: String) {
+        if (!visible) return
         // SACD tracks carry their source ISO/share after the encoded mediaId fields;
         // folder artwork lives beside that file, not beside the "sacd:" pseudo-URI.
         val sourceUri = SacdSupport.parseTrackInfo(uri)?.srcUri ?: uri
-        // The cache key must include the track's source folder, not just its tags.
-        // Multi-disc releases (and duplicate rips of the same album in different
-        // folders) commonly share identical artist/album metadata across discs while
-        // each disc's folder has its own cover.jpg — keying on metadata alone meant
-        // the first disc's art (or a stale online match) stuck for every later disc,
-        // showing the wrong disc's cover once playback moved on.
-        val artKey = "$artist|${album ?: track}|${folderKeyFor(sourceUri)}"
+        // Both the track and its merged metadata may change while a request is running.
+        val artworkData = mediaController?.mediaMetadata?.artworkData
+            ?: mediaController?.currentMediaItem?.mediaMetadata?.artworkData
+        val artKey = "$uri|$artist|${album ?: track}|${System.identityHashCode(artworkData)}"
         if (artKey == lastArtKey) return
         lastArtKey = artKey
 
         // 1 — Embedded artwork from ExoPlayer (ID3v2 APIC / FLAC PICTURE tag)
-        val artworkData = mediaController?.mediaMetadata?.artworkData
-            ?: mediaController?.currentMediaItem?.mediaMetadata?.artworkData
-        if (artworkData != null && artworkData.isNotEmpty()) {
-            val bmp = BitmapFactory.decodeByteArray(artworkData, 0, artworkData.size)
-            if (bmp != null) {
-                showArt(bmp)
-                return
-            }
-        }
+        artJob?.cancel(true)
+        artWorker.queue.clear()
+        artHttpClient.dispatcher.cancelAll()
 
         // Placeholder while loading
         showArtPlaceholder()
 
-        if (artist.isBlank() || artist.equals("Unknown Artist", ignoreCase = true)) return
-
         // Capture key so closure can detect stale results after track change
         val capturedKey = artKey
 
-        Thread {
+        artJob = artWorker.submit {
             // 2 — Local folder artwork
-            var bitmap = fetchLocalFolderArt(sourceUri)
+            var bitmap = artworkData?.let(Artwork::decode) ?: fetchLocalFolderArt(sourceUri)
 
-            if (bitmap == null) {
+            if (bitmap == null && !Thread.currentThread().isInterrupted &&
+                artist.isNotBlank() && !artist.equals("Unknown Artist", true)) {
                 val sArtist = sanitizeForSearch(artist)
                 val sAlbum  = album?.let { sanitizeForSearch(it) }
                 val sTrack  = sanitizeForSearch(track)
@@ -886,7 +898,7 @@ class NowPlayingActivity : BaseActivity() {
                 if (capturedKey != lastArtKey) return@runOnUiThread   // track changed while fetching
                 if (bitmap != null) showArt(bitmap) else showArtPlaceholder()
             }
-        }.start()
+        }
     }
 
     /** Shows a cover: fades it in and paints the blurred backdrop from it. */
@@ -941,36 +953,6 @@ class NowPlayingActivity : BaseActivity() {
     }
 
     /**
-     * Identifies the folder a track lives in, so the art cache/dedup key (see
-     * [loadAlbumArt]) distinguishes tracks that share artist/album tags but live in
-     * different folders — e.g. a "Disc 1"/"Disc 2" box-set split, where each disc's
-     * folder has its own cover.jpg. Falls back to the full URI (e.g. for http(s)
-     * streams, where there is no folder to speak of and each source is distinct anyway).
-     */
-    private fun folderKeyFor(uriString: String): String {
-        return try {
-            when {
-                uriString.startsWith("smb://") -> {
-                    uriString.substringBeforeLast("/", uriString)
-                }
-                uriString.startsWith("file://") || uriString.startsWith("/") -> {
-                    java.io.File(localPathFor(uriString)).parent ?: uriString
-                }
-                uriString.startsWith("content://") -> {
-                    val uri = uriString.toUri()
-                    if (android.provider.DocumentsContract.isDocumentUri(this, uri)) {
-                        val docId = android.provider.DocumentsContract.getDocumentId(uri)
-                        if (docId.contains("/")) "${uri.authority}:${docId.substringBeforeLast("/")}" else uriString
-                    } else uriString
-                }
-                else -> uriString
-            }
-        } catch (e: Exception) {
-            uriString
-        }
-    }
-
-    /**
      * Filesystem path of a `file://` (percent-encoded) or bare-path URI. Decoding is
      * essential: `Uri.fromFile()` escapes spaces and non-ASCII characters, so the raw
      * URI text contains `%20` and `File(...)` would look for a folder literally named
@@ -992,7 +974,7 @@ class NowPlayingActivity : BaseActivity() {
                     try {
                         val artFile = SmbFile(parent + name, SmbContext.getContextForUri(uriString))
                         if (artFile.exists()) {
-                            artFile.getInputStream().use { return BitmapFactory.decodeStream(it) }
+                            artFile.getInputStream().use { input -> Artwork.read(input)?.let(Artwork::decode) }?.let { return it }
                         }
                     } catch (_: Exception) {}
                 }
@@ -1002,7 +984,7 @@ class NowPlayingActivity : BaseActivity() {
                 for (name in FOLDER_ART_NAMES) {
                     val artFile = java.io.File(parent, name)
                     if (artFile.exists()) {
-                        return BitmapFactory.decodeFile(artFile.absolutePath)
+                        artFile.inputStream().use { input -> Artwork.read(input)?.let(Artwork::decode) }?.let { return it }
                     }
                 }
             } else if (uriString.startsWith("content://")) {
@@ -1017,7 +999,7 @@ class NowPlayingActivity : BaseActivity() {
                             try {
                                 val childId = if (parentId.endsWith("/")) "$parentId$name" else "$parentId/$name"
                                 val childUri = android.provider.DocumentsContract.buildDocumentUri(authority, childId)
-                                contentResolver.openInputStream(childUri)?.use { return BitmapFactory.decodeStream(it) }
+                                contentResolver.openInputStream(childUri)?.use { input -> Artwork.read(input)?.let(Artwork::decode) }?.let { return it }
                             } catch (_: Exception) {}
                         }
                     }
@@ -1058,7 +1040,7 @@ class NowPlayingActivity : BaseActivity() {
             // /front-250 redirects to the real image — OkHttp follows automatically
             val caaUrl = "https://coverartarchive.org/release/$bestMbid/front-250"
             val imgBytes = artGetBytes(caaUrl) ?: return null
-            BitmapFactory.decodeByteArray(imgBytes, 0, imgBytes.size)
+            Artwork.decode(imgBytes)
         } catch (e: Exception) {
             Log.d("AlbumArt", "MusicBrainz failed: ${e.message}")
             null
@@ -1083,7 +1065,7 @@ class NowPlayingActivity : BaseActivity() {
                 ?.replace("100x100bb", "600x600bb") ?: return null
 
             val imgBytes = artGetBytes(artUrl) ?: return null
-            BitmapFactory.decodeByteArray(imgBytes, 0, imgBytes.size)
+            Artwork.decode(imgBytes)
         } catch (e: Exception) {
             Log.d("AlbumArt", "iTunes failed: ${e.message}")
             null
@@ -1092,6 +1074,7 @@ class NowPlayingActivity : BaseActivity() {
 
     /** GET request returning response body as String, or null on non-2xx. */
     private fun artGet(url: String, accept: String): String? {
+        if (Thread.currentThread().isInterrupted) return null
         val req = Request.Builder().url(url)
             .header("User-Agent", "BitperfectPlayer/2.3 (https://github.com/antoxa78/BitperfectPlayer)")
             .header("Accept", accept)
@@ -1100,17 +1083,18 @@ class NowPlayingActivity : BaseActivity() {
         // non-2xx responses where body?.string() would otherwise leave the
         // connection open and exhaust the OkHttp pool (BUG-9).
         return artHttpClient.newCall(req).execute().use { resp ->
-            if (resp.isSuccessful) resp.body?.string() else null
+            if (resp.isSuccessful) resp.body?.byteStream()?.let { Artwork.read(it, 256 * 1024)?.decodeToString() } else null
         }
     }
 
     /** GET request returning response body as ByteArray, or null on non-2xx. */
     private fun artGetBytes(url: String): ByteArray? {
+        if (Thread.currentThread().isInterrupted) return null
         val req = Request.Builder().url(url)
             .header("User-Agent", "BitperfectPlayer/2.3 (https://github.com/antoxa78/BitperfectPlayer)")
             .build()
         return artHttpClient.newCall(req).execute().use { resp ->
-            if (resp.isSuccessful) resp.body?.bytes() else null
+            if (resp.isSuccessful) resp.body?.byteStream()?.let { Artwork.read(it) } else null
         }
     }
 
@@ -1140,6 +1124,7 @@ class NowPlayingActivity : BaseActivity() {
     // ── Progress bar ──────────────────────────────────────────────────────────
 
     private fun startProgressUpdate() {
+        if (!visible) return
         // Cancel any existing loop before starting a new one so there is never
         // more than one concurrent progress-update Runnable (BUG-10).
         progressUpdateRunnable?.let { handler.removeCallbacks(it) }
@@ -1170,7 +1155,7 @@ class NowPlayingActivity : BaseActivity() {
                 // claims the DAC a moment after play, or falls back), so poll it.
                 updateHeaderLine()
 
-                handler.postDelayed(this, PROGRESS_TICK_MS)
+                if (visible && c.isPlaying) handler.postDelayed(this, PROGRESS_TICK_MS)
             }
         }
         progressUpdateRunnable = runnable

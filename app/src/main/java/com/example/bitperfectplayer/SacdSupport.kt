@@ -76,7 +76,7 @@ object SacdSupport {
         val json = try {
             SacdBridge.nativeAlbumInfoReader(access, area)
         } catch (e: Exception) {
-            Log.w(TAG, "nativeAlbumInfoReader threw", e)
+            Log.w(TAG, "nativeAlbumInfoReader threw ${e.javaClass.simpleName}")
             return Result.failure(e)
         }
         if (json.startsWith("ERR")) {
@@ -120,7 +120,7 @@ object SacdSupport {
                     .build()
             )
         }
-        Log.i(TAG, "buildTrackMediaItems: ${items.size} tracks from $srcUri")
+        Log.i(TAG, "buildTrackMediaItems: ${items.size} tracks from ${SmbUris.publicPath(srcUri)}")
         return Result.success(items)
     }
 }

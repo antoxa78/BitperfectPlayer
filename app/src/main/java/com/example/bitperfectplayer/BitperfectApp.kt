@@ -12,11 +12,18 @@ import android.util.Log
  * USB DAC, so logcat over adb is unavailable while the DAC is in use.
  */
 class BitperfectApp : Application() {
+    companion object {
+        internal lateinit var smbShares: android.content.SharedPreferences
+            private set
+    }
 
     override fun onCreate() {
         super.onCreate()
+        smbShares = getSharedPreferences("SmbShares", MODE_PRIVATE)
         val isMainProcess = android.app.Application.getProcessName() == packageName
         if (isMainProcess) {
+            try { PrivateCredentials.migrate(this) }
+            catch (e: Exception) { Log.w("BitperfectApp", "Credential migration pending: ${e.javaClass.simpleName}") }
             try {
                 DebugLog.install(this)
                 DebugLogServer.apply(this)

@@ -13,13 +13,18 @@ class DebugLogScrubTest {
 
     @Test fun smbCredentialsAreMasked() {
         assertEquals(
-            "SmbDataSource: open smb://guest:***@nas/music/Track.flac",
+            "SmbDataSource: open smb://nas/music/Track.flac",
             DebugLog.scrub("SmbDataSource: open smb://guest:hunter2@nas/music/Track.flac")
         )
     }
 
     @Test fun smbCredentialsAreMaskedWithoutAUser() {
-        assertEquals("open smb://guest:***@nas/share", DebugLog.scrub("open smb://guest:pw@nas/share"))
+        assertEquals("open smb://nas/share", DebugLog.scrub("open smb://:pw@nas/share"))
+    }
+
+    @Test fun wrappedSmbSourceAlsoHidesUsername() {
+        assertEquals("id=sacd:0:3:176400:250:smb://nas/duet@home.iso",
+            DebugLog.scrub("id=sacd:0:3:176400:250:smb://a%3Ab:p%2F%40@nas/duet@home.iso"))
     }
 
     @Test fun mpdPasswordCommandIsMasked() {

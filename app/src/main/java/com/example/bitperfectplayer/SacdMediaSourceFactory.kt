@@ -69,11 +69,17 @@ class SacdMediaSourceFactory(
 
         val dsf = dataSourceFactory
         val uri = mediaItem.localConfiguration?.uri?.toString() ?: mediaItem.mediaId
-        if (dsf != null && (DsdFileExtractor.isDsdFileUri(uri) || isDsdContentUri(uri))) {
+        if (dsf != null && DsdFileExtractor.isDsdFileUri(uri)) {
             return maybeClip(mediaItem, createDsdFileSource(mediaItem, dsf))
         }
-        if (dsf != null && (WavPackExtractor.isWavPackUri(uri) || isWavPackContentUri(uri))) {
+        if (dsf != null && WavPackSupport.canOpen(uri, context) &&
+            WavPackExtractor.isWavPackUri(uri)) {
             return createWavPackSource(mediaItem, uri)
+        }
+        if (dsf != null && context != null && uri.startsWith("content://") &&
+            Util.inferContentTypeForUriAndMimeType(Uri.parse(uri), mediaItem.localConfiguration?.mimeType) == C.CONTENT_TYPE_OTHER &&
+            mediaItem.localConfiguration?.drmConfiguration == null) {
+            return maybeClip(mediaItem, createDocumentSource(mediaItem, uri, dsf))
         }
         // DefaultMediaSourceFactory applies the item's ClippingConfiguration itself.
         return delegate.createMediaSource(mediaItem)
@@ -106,22 +112,55 @@ class SacdMediaSourceFactory(
      * default extractors, which cannot play it: ask the provider for the
      * display name instead.
      */
-    private fun isDsdContentUri(uri: String): Boolean = matchesDisplayName(uri) { DsdFileExtractor.isDsdFileUri(it) }
-
-    private fun isWavPackContentUri(uri: String): Boolean = matchesDisplayName(uri) { WavPackExtractor.isWavPackUri(it) }
-
-    private inline fun matchesDisplayName(uri: String, test: (String) -> Boolean): Boolean {
-        val ctx = context ?: return false
-        if (!uri.startsWith("content://")) return false
-        return try {
-            ctx.contentResolver.query(
-                Uri.parse(uri), arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null
-            )?.use { c ->
-                if (c.moveToFirst()) test(c.getString(0) ?: "") else false
-            } ?: false
-        } catch (_: Exception) {
-            false
+    private fun createDocumentSource(item: MediaItem, uri: String, dsf: DataSource.Factory): MediaSource {
+        // DataSource.open and Extractor.init both run on the loader. Neither creating a
+        // source nor creating a period should need to contact the document provider.
+        val name by lazy {
+            runCatching {
+                context?.contentResolver?.query(Uri.parse(uri), arrayOf(OpenableColumns.DISPLAY_NAME),
+                    null, null, null)?.use { if (it.moveToFirst()) it.getString(0) else null }
+            }.getOrNull().orEmpty()
         }
+        val factory = ProgressiveMediaSource.Factory(DataSource.Factory {
+            object : DataSource {
+                private var active: DataSource? = null
+                private val listeners = mutableListOf<androidx.media3.datasource.TransferListener>()
+                override fun addTransferListener(listener: androidx.media3.datasource.TransferListener) {
+                    listeners.add(listener)
+                    active?.addTransferListener(listener)
+                }
+                override fun open(dataSpec: DataSpec): Long {
+                    val source = if (WavPackExtractor.isWavPackUri(name)) WavPackPassthroughDataSource() else dsf.createDataSource()
+                    active = source
+                    listeners.forEach(source::addTransferListener)
+                    return source.open(dataSpec)
+                }
+                override fun read(buffer: ByteArray, offset: Int, length: Int) = active!!.read(buffer, offset, length)
+                override fun getUri(): Uri = active?.uri ?: Uri.parse(uri)
+                override fun close() { try { active?.close() } finally { active = null } }
+            }
+        }, ProgressiveMediaExtractor.Factory {
+            object : ProgressiveMediaExtractor {
+                private var extractor: ProgressiveMediaExtractor? = null
+                override fun init(dataReader: androidx.media3.common.DataReader, resource: Uri, headers: Map<String, List<String>>,
+                                  position: Long, length: Long, output: androidx.media3.extractor.ExtractorOutput) {
+                    val selected = extractor ?: when {
+                        WavPackExtractor.isWavPackUri(name) -> WavPackProgressiveMediaExtractor { WavPackSupport.openAccess(uri, context) }
+                        else -> androidx.media3.exoplayer.source.BundledExtractorsAdapter(
+                            if (DsdFileExtractor.isDsdFileUri(name)) ExtractorsFactory { arrayOf(DsdFileExtractor(dopActive())) }
+                            else androidx.media3.extractor.DefaultExtractorsFactory().setConstantBitrateSeekingEnabled(true))
+                    }.also { extractor = it }
+                    selected.init(dataReader, resource, headers, position, length, output)
+                }
+                override fun release() { extractor?.release() }
+                override fun disableSeekingOnMp3Streams() { extractor?.disableSeekingOnMp3Streams() }
+                override fun getCurrentInputPosition() = extractor?.currentInputPosition ?: -1L
+                override fun seek(position: Long, seekTimeUs: Long) { extractor?.seek(position, seekTimeUs) }
+                override fun read(positionHolder: androidx.media3.extractor.PositionHolder) = extractor!!.read(positionHolder)
+            }
+        })
+        loadErrorHandlingPolicy?.let(factory::setLoadErrorHandlingPolicy)
+        return factory.createMediaSource(item)
     }
 
     private fun dopActive(): Boolean = context?.let { PlaybackService.isDopOutputActive(it) } == true
@@ -140,21 +179,14 @@ class SacdMediaSourceFactory(
      * arbitrary block, so the extractor owns its I/O through a [SacdRandomAccess] and the
      * DataSource is only a pass-through — the same shape as the SACD source above.
      *
-     * The access handle is probed once here so a file that cannot be opened still falls
-     * back to the default sources; that probe becomes the first period's handle (no
-     * second open) and every extractor closes its own handle in `release()`.
+     * Opening belongs to extractor init on the loader thread. A queued source may
+     * never have a period, and two periods must not share a file handle.
      */
     private fun createWavPackSource(mediaItem: MediaItem, uri: String): MediaSource {
-        val probe = WavPackSupport.openAccess(uri, context)
-            ?: return delegate.createMediaSource(mediaItem)
-        val first = java.util.concurrent.atomic.AtomicReference<SacdRandomAccess?>(probe)
         val factory = ProgressiveMediaSource.Factory(
             DataSource.Factory { WavPackPassthroughDataSource() },
             ProgressiveMediaExtractor.Factory {
-                val access = first.getAndSet(null)
-                    ?: WavPackSupport.openAccess(uri, context)
-                    ?: throw java.io.IOException("WavPack source unavailable: $uri")
-                WavPackProgressiveMediaExtractor(access)
+                WavPackProgressiveMediaExtractor { WavPackSupport.openAccess(uri, context) }
             }
         )
         loadErrorHandlingPolicy?.let { factory.setLoadErrorHandlingPolicy(it) }

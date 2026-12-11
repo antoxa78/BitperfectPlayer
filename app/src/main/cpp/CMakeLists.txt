@@ -30,7 +30,6 @@ set(SACD_LIBRARY_SOURCES
     ${THIRD_PARTY}/sacd/libsacd/scarletbook.c
     ${THIRD_PARTY}/sacd/libsacd/sacd_ripper.pb.c
     ${THIRD_PARTY}/sacd/libsacd/sacd_pb_stream.c
-    ${THIRD_PARTY}/sacd/libdstdec/buffer_pool.c
     ${THIRD_PARTY}/sacd/libdstdec/ccp_calc.c
     ${THIRD_PARTY}/sacd/libdstdec/dst_ac.c
     ${THIRD_PARTY}/sacd/libdstdec/dst_data.c
@@ -38,7 +37,6 @@ set(SACD_LIBRARY_SOURCES
     ${THIRD_PARTY}/sacd/libdstdec/dst_fram.c
     ${THIRD_PARTY}/sacd/libdstdec/dst_init.c
     ${THIRD_PARTY}/sacd/libdstdec/unpack_dst.c
-    ${THIRD_PARTY}/sacd/libdstdec/yarn.c
     ${THIRD_PARTY}/sacd/libcommon/fileutils.c
     ${THIRD_PARTY}/sacd/libcommon/log.c
     ${THIRD_PARTY}/sacd/libcommon/logging.c

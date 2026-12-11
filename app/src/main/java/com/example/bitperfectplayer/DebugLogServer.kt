@@ -42,6 +42,9 @@ object DebugLogServer {
     @Volatile private var boundPort = 0
     private var serverSocket: ServerSocket? = null
     private var acceptThread: Thread? = null
+    private val clients = mutableSetOf<Socket>()
+    @Volatile var accessCode = ""
+        private set
     @Volatile private var appContext: Context? = null
 
     // ── Configuration ───────────────────────────────────────────────────────
@@ -57,7 +60,7 @@ object DebugLogServer {
     /** Port actually bound, or 0 while the server is down. */
     fun getPort(): Int = boundPort
 
-    fun isRunning(): Boolean = running
+    fun isRunning(): Boolean = boundPort != 0
 
     /** Persists the toggle and starts/stops the listener to match. */
     fun setEnabled(ctx: Context, enabled: Boolean) {
@@ -74,59 +77,66 @@ object DebugLogServer {
 
     // ── Lifecycle ───────────────────────────────────────────────────────────
 
-    fun start(context: Context) {
+    @Synchronized fun start(context: Context) {
         appContext = context.applicationContext
         if (running) return
         val port = getConfiguredPort(context.applicationContext)
         running = true
-        acceptThread = Thread({ acceptLoop(port) }, "debuglog-http").apply {
+        val code = (10000000 + java.security.SecureRandom().nextInt(90000000)).toString()
+        accessCode = code
+        val listener = ServerSocket()
+        serverSocket = listener
+        acceptThread = Thread({ acceptLoop(listener, port, code) }, "debuglog-http").apply {
             isDaemon = true
             start()
         }
     }
 
-    fun stop() {
+    @Synchronized fun stop() {
         running = false
         boundPort = 0
         try { serverSocket?.close() } catch (_: Exception) {}
         serverSocket = null
+        clients.forEach { runCatching { it.close() } }
+        clients.clear()
+        accessCode = ""
+        acceptThread?.interrupt()
         acceptThread = null
     }
 
-    private fun acceptLoop(port: Int) {
-        var bound: ServerSocket? = null
-        for (attempt in 1..3) {
-            if (!running) return
-            try {
-                bound = ServerSocket().apply {
-                    reuseAddress = true
-                    bind(InetSocketAddress(port))
+    private fun acceptLoop(listener: ServerSocket, port: Int, code: String) {
+        try {
+            listener.use {
+                it.reuseAddress = true
+                it.bind(InetSocketAddress(port))
+                synchronized(this) {
+                    if (serverSocket !== listener) return
+                    boundPort = it.localPort
                 }
-                break
-            } catch (e: Exception) {
-                Log.w(TAG, "bind attempt $attempt failed on $port: ${e.message}")
-                try { Thread.sleep(5000) } catch (_: InterruptedException) { return }
+                while (!it.isClosed) {
+                    val client = it.accept()
+                    synchronized(this) {
+                        if (serverSocket !== listener || clients.size >= 4) client.close()
+                        else {
+                            clients.add(client)
+                            Thread({
+                                try { handle(client, code) } catch (_: Exception) {}
+                                finally { synchronized(this) { clients.remove(client) } }
+                            }, "debuglog-http-client").apply { isDaemon = true }.start()
+                        }
+                    }
+                }
             }
-        }
-        val ss = bound
-        if (ss == null || !running) { running = false; return }
-        serverSocket = ss
-        boundPort = ss.localPort
-        Log.i(TAG, "Debug log server listening on $boundPort")
-        while (running) {
-            val client = try { ss.accept() } catch (_: Exception) { if (running) continue else break }
-            // Serve each client on its own thread: a browser preconnect socket that
-            // never sends a request used to block the accept loop for the whole
-            // soTimeout (5 s), stalling /log and /status for every other reader.
-            Thread({
-                try { handle(client) } catch (t: Throwable) { Log.d(TAG, "request failed: ${t.message}") }
-            }, "debuglog-http-client").apply { isDaemon = true }.start()
+        } catch (e: Exception) {
+            if (!listener.isClosed) Log.w(TAG, "Debug listener failed on $port", e)
+        } finally {
+            synchronized(this) { if (serverSocket === listener) stop() }
         }
     }
 
     // ── HTTP ────────────────────────────────────────────────────────────────
 
-    private fun handle(client: Socket) {
+    private fun handle(client: Socket, code: String) {
         try {
             client.soTimeout = 5000
             val input = client.getInputStream()
@@ -134,9 +144,18 @@ object DebugLogServer {
             val requestLine = readLine(input) ?: return
             // Drain headers (bounded) so the client doesn't see a reset.
             var headers = 0
+            val credential = android.util.Base64.encodeToString("debug:$code".toByteArray(), android.util.Base64.NO_WRAP)
+            var authenticated = false
             while (headers++ < 50) {
-                val header = readLine(input) ?: break
+                val header = readLine(input) ?: return
                 if (header.isEmpty()) break
+                if (header.substringBefore(':').equals("Authorization", true)) {
+                    authenticated = header.substringAfter(':').trim() == "Basic $credential"
+                }
+            }
+            if (!authenticated) {
+                out.write("HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"Debug log\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                return
             }
             val target = requestLine.split(' ').getOrNull(1) ?: "/"
             val path = target.substringBefore('?')
@@ -151,7 +170,8 @@ object DebugLogServer {
                     } else DebugLog.text(lines)
                     respondText(out, body)
                 }
-                "/clear" -> { DebugLog.clear(); respondText(out, "cleared\n") }
+                "/clear" -> if (requestLine.startsWith("POST ")) { DebugLog.clear(); respondText(out, "cleared\n") }
+                    else respondText(out, "POST required\n", "405 Method Not Allowed")
                 "/status" -> respondText(out, statusText())
                 "/favicon.ico" -> respond(out, "204 No Content", "text/plain", ByteArray(0))
                 else -> respondText(out, "not found\n", "404 Not Found")
@@ -197,7 +217,7 @@ object DebugLogServer {
         <header>
           <strong>Debug Log</strong>
           <span id="meta">loading...</span>
-          <button onclick="fetch('/clear').then(tick)">Clear</button>
+          <button onclick="fetch('/clear',{method:'POST'}).then(tick)">Clear</button>
         </header>
         <pre id="log"></pre>
         <script>
@@ -239,7 +259,8 @@ object DebugLogServer {
             val b = input.read()
             if (b == -1) return if (sb.isEmpty()) null else sb.toString()
             if (b == '\n'.code) return sb.toString().trimEnd('\r')
-            if (sb.length < 8192) sb.append(b.toChar())
+            if (sb.length >= 8192) throw java.io.IOException("Header too long")
+            sb.append(b.toChar())
         }
     }
 }

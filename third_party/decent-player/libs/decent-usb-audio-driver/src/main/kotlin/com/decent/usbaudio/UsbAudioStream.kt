@@ -66,10 +66,16 @@ class UsbAudioStream(
 
     /** True when the stream is actively running (after start, before stop/error). */
     val isAlive: Boolean
+        @Synchronized
         get() = nativeHandle != 0L && nativeIsRunning(nativeHandle)
 
-    /** Total frames written to USB since last start(). Used for position tracking. */
+    val hasWriteError: Boolean
+        @Synchronized
+        get() = nativeHandle != 0L && nativeHasWriteError(nativeHandle)
+
+    /** Whole frames submitted to usbfs since start/flush, not hardware presentation time. */
     val framesWritten: Long
+        @Synchronized
         get() = if (nativeHandle != 0L) nativeGetFramesWritten(nativeHandle) else 0L
 
     /**
@@ -137,7 +143,7 @@ class UsbAudioStream(
             2 -> 16   // C.ENCODING_PCM_16BIT
             0x15 -> 24 // C.ENCODING_PCM_24BIT
             0x16 -> 32 // C.ENCODING_PCM_32BIT
-            else -> return
+            else -> 0 // native write reports unsupported PCM through hasWriteError
         }
         nativeUsbAudioWriteRaw(nativeHandle, pcmBuffer, inputBitDepth)
     }
@@ -160,6 +166,11 @@ class UsbAudioStream(
         nativeFlush(nativeHandle)
     }
 
+    /** Writer thread only. Send a final partial transfer and wait for its completion. */
+    fun finish() {
+        if (nativeHandle != 0L) nativeFinish(nativeHandle)
+    }
+
     /**
      * Drain all in-flight URBs. Blocks until every URB is reaped.
      *
@@ -178,7 +189,7 @@ class UsbAudioStream(
     /**
      * Release all native resources. The instance must not be used after this.
      */
-    fun release() {
+    @Synchronized fun release() {
         if (nativeHandle == 0L) return
         nativeUsbAudioDestroy(nativeHandle)
         nativeHandle = 0L
@@ -199,6 +210,8 @@ class UsbAudioStream(
     private external fun nativeUsbAudioWriteRaw(handle: Long, pcmBuffer: ByteArray, inputBitDepth: Int)
     private external fun nativeUsbAudioStop(handle: Long)
     private external fun nativeFlush(handle: Long)
+    private external fun nativeFinish(handle: Long)
+    private external fun nativeHasWriteError(handle: Long): Boolean
     private external fun nativeDrainUrbs(handle: Long, discardPending: Boolean): Int
     private external fun nativeUsbAudioDestroy(handle: Long)
     private external fun nativeIsRunning(handle: Long): Boolean

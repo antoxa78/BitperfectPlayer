@@ -72,7 +72,7 @@ void ReadDSDframe(StrData       *SD,
                   int           NrOfChannels, 
                   unsigned char *DSDFrame);
 
-int RiceDecode(StrData* SD, int m);
+static int RiceDecode(StrData* SD, int m, int *value);
 int Log2RoundUp(long x);
 
 int ReadTableSegmentData(StrData* SD, 
@@ -138,7 +138,7 @@ void ReadDSDframe(StrData      *S,
 /*                                                                         */
 /***************************************************************************/
 
-int RiceDecode(StrData* S, int m)
+static int RiceDecode(StrData* S, int m, int *value)
 {
   int LSBs;
   int Nr;
@@ -150,26 +150,27 @@ int RiceDecode(StrData* S, int m)
   RunLength = 0;
   do
   {
-    FIO_BitGetIntUnsigned(S,1, &RLBit);
+    if (FIO_BitGetIntUnsigned(S, 1, &RLBit)) return -1;
     RunLength += (1-RLBit);
   } while (RLBit == 0);
 
   /* Retrieve least significant bits */
-  FIO_BitGetIntUnsigned(S, m, &LSBs);
+  if (FIO_BitGetIntUnsigned(S, m, &LSBs)) return -1;
 
   Nr = (RunLength << m) + LSBs;
 
   /* Retrieve optional sign bit */
   if (Nr != 0)
   {
-    FIO_BitGetIntUnsigned(S, 1, &Sign);
+    if (FIO_BitGetIntUnsigned(S, 1, &Sign)) return -1;
     if (Sign == 1)
     {
       Nr = -Nr;
     }
   }
 
-  return Nr;
+  *value = Nr;
+  return 0;
 }
 
 /***************************************************************************/
@@ -673,7 +674,7 @@ int ReadFilterCoefSets(StrData     *SD,
         return DSTErr_NegativeBitAllocation;
 
       bestmethod = CF->BestMethod[FilterNr];
-      if (CF->CPredOrder[bestmethod] >= FH->PredOrder[FilterNr])
+      if (bestmethod >= NROFFRICEMETHODS || CF->CPredOrder[bestmethod] >= FH->PredOrder[FilterNr])
         return DSTErr_InvalidCoefficientCoding;
 
       for(CoefNr = 0; CoefNr < CF->CPredOrder[bestmethod]; CoefNr++)
@@ -690,10 +691,9 @@ int ReadFilterCoefSets(StrData     *SD,
         for (TapNr = 0, x = 0; TapNr < CF->CPredOrder[bestmethod]; TapNr++)
           x += CF->CPredCoef[bestmethod][TapNr] * FH->ICoefA[FilterNr][CoefNr - TapNr - 1];
 
-        if (x >= 0)
-          c = RiceDecode(SD, CF->m[FilterNr][bestmethod]) - (x+4)/8;
-        else
-          c = RiceDecode(SD, CF->m[FilterNr][bestmethod]) + (-x+3)/8;
+        if (RiceDecode(SD, CF->m[FilterNr][bestmethod], &c))
+          return DSTErr_NegativeBitAllocation;
+        c += x >= 0 ? -(x+4)/8 : (-x+3)/8;
 
         if ((c < -(1<<(SIZE_PREDCOEF-1))) || (c >= (1<<(SIZE_PREDCOEF-1))))
           return DSTErr_InvalidCoefficientRange;
@@ -773,7 +773,7 @@ int ReadProbabilityTables(StrData      *SD,
           return DSTErr_NegativeBitAllocation;
 
         bestmethod = CP->BestMethod[PtableNr];
-        if (CP->CPredOrder[bestmethod] >= FH->PtableLen[PtableNr])
+        if (bestmethod >= NROFPRICEMETHODS || CP->CPredOrder[bestmethod] >= FH->PtableLen[PtableNr])
           return DSTErr_InvalidPtableCoding;
 
         for(EntryNr = 0; EntryNr < CP->CPredOrder[bestmethod]; EntryNr++)
@@ -795,10 +795,9 @@ int ReadProbabilityTables(StrData      *SD,
           for (TapNr = 0, x = 0; TapNr < CP->CPredOrder[bestmethod]; TapNr++)
             x += CP->CPredCoef[bestmethod][TapNr] * P_one[PtableNr][EntryNr - TapNr - 1];
 
-          if (x >= 0)
-            c = RiceDecode(SD, CP->m[PtableNr][bestmethod]) - (x+4)/8;
-          else
-            c = RiceDecode(SD, CP->m[PtableNr][bestmethod])+ (-x+3)/8;
+          if (RiceDecode(SD, CP->m[PtableNr][bestmethod], &c))
+            return DSTErr_NegativeBitAllocation;
+          c += x >= 0 ? -(x+4)/8 : (-x+3)/8;
 
           if ((c < 1) || (c > (1 << (AC_BITS - 1))))
             return DSTErr_InvalidPtableRange;
@@ -896,10 +895,10 @@ int UnpackDSTframe(ebunch*  D,
   int   Dummy;
   int ret = DSTErr_NoError;
 
-  /* fill internal buffer with DSTframe */
-  ret = FillBuffer(&D->S, DSTdataframe, D->FrameHdr.CalcNrOfBytes);
-  if(ret != DSTErr_NoError)
-    goto LAB_final;
+  /* The job owns this input until DST_FramDSTDecode returns. */
+  D->S.pDSTdata = DSTdataframe;
+  D->S.TotalBytes = D->FrameHdr.CalcNrOfBytes;
+  ResetReadingIndex(&D->S);
 
   /* interpret DST header byte */
   if (FIO_BitGetIntUnsigned(&D->S, 1, &D->FrameHdr.DSTCoded))
@@ -926,6 +925,10 @@ int UnpackDSTframe(ebunch*  D,
     }
 
     /* Read DSD data and put in output stream */
+    if (D->S.TotalBytes - 1 < D->FrameHdr.ByteStreamLen) {
+      ret = DSTErr_NegativeBitAllocation;
+      goto LAB_final;
+    }
     ReadDSDframe(&D->S, D->FrameHdr.MaxFrameLen, D->FrameHdr.NrOfChannels, DSDdataframe);
   }
   else
@@ -953,6 +956,10 @@ int UnpackDSTframe(ebunch*  D,
     }
 
     D->ADataLen = D->FrameHdr.CalcNrOfBits - get_in_bitcount(&D->S);
+    if (D->ADataLen <= 0 || D->ADataLen > D->FrameHdr.BitStreamLen) {
+      ret = DSTErr_InvalidArithmeticCode;
+      goto LAB_final;
+    }
     ReadArithmeticCodedData(&D->S, D->ADataLen, D->AData);
 
     if ((D->ADataLen > 0) && (D->AData[0] != 0))
@@ -963,7 +970,8 @@ int UnpackDSTframe(ebunch*  D,
 
 LAB_final:
 
-  DeleteBuffer(&D->S);
+  D->S.pDSTdata = NULL;
+  D->S.TotalBytes = 0;
 
   return ret;
 }

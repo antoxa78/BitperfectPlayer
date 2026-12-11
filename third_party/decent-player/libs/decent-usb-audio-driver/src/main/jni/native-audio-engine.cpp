@@ -479,6 +479,8 @@ static bool takeNextTrack(NativeAudioEngine *engine) {
 
 static void *decodeThreadFunc(void *arg) {
     auto *engine = static_cast<NativeAudioEngine *>(arg);
+    UsbAudioContext *usb = engine->usbCtx;
+    int previousTrackFrames = usb->residualBytes / usb->bytesPerFrame;
     raiseToUrgentAudioPriority("Decode thread");
     LOGI("Decode thread started: rate=%d ch=%d bits=%d dacBits=%d",
          engine->sampleRate, engine->channels,
@@ -494,6 +496,8 @@ static void *decodeThreadFunc(void *arg) {
         // Handle seek
         int64_t targetSample = engine->seekTarget.exchange(-1);
         if (targetSample >= 0) {
+            if (!flushUsbAudio(usb)) break;
+            previousTrackFrames = 0;
             FLAC__uint64 totalSamples = engine->parser->getTotalSamples();
             LOGI("Seek: target=%lld total=%llu state=%s",
                  (long long)targetSample, (unsigned long long)totalSamples,
@@ -532,7 +536,17 @@ static void *decodeThreadFunc(void *arg) {
                      (long long)engine->framesDecoded.load());
                 // Gapless: continue straight into the queued next track (same
                 // USB stream, residual bytes carried over) instead of exiting.
-                if (engine->running.load() && takeNextTrack(engine)) continue;
+                if (engine->running.load() && takeNextTrack(engine)) {
+                    previousTrackFrames = usb->residualBytes / usb->bytesPerFrame;
+                    continue;
+                }
+                if (engine->running.load()) {
+                    const auto before = usb->framesWritten.load();
+                    finishUsbAudio(usb);
+                    const auto submitted = usb->framesWritten.load() - before;
+                    if (submitted > previousTrackFrames)
+                        engine->framesDecoded.fetch_add(submitted - previousTrackFrames);
+                }
             } else {
                 LOGE("Decode error: %s",
                      engine->parser->getDecoderStateString());
@@ -578,9 +592,14 @@ static void *decodeThreadFunc(void *arg) {
         if (!engine->running.load()) break;
 
         // Submit to USB (blocks naturally on URB pipeline = perfect backpressure)
-        submitPcmToUrbs(engine->usbCtx, usbData, usbBytes);
-
-        int64_t newTotal = engine->framesDecoded.fetch_add(framesInBuffer) + framesInBuffer;
+        const auto before = usb->framesWritten.load();
+        bool accepted = submitPcmToUrbs(usb, usbData, usbBytes);
+        int64_t submitted = usb->framesWritten.load() - before;
+        int carried = submitted < previousTrackFrames ? (int)submitted : previousTrackFrames;
+        previousTrackFrames -= carried;
+        submitted -= carried;
+        int64_t newTotal = engine->framesDecoded.fetch_add(submitted) + submitted;
+        if (!accepted) break;
         // Log every ~1 second of audio
         if (newTotal % engine->sampleRate < framesInBuffer) {
             LOGI("Decode: %lld frames (~%.0f sec)",

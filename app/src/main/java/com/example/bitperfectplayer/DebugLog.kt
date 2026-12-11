@@ -75,7 +75,7 @@ object DebugLog {
     /**
      * Credential scrubbers. Applied to every captured line, because logcat is
      * a plain-text channel that ends up on the network and on disk:
-     *  - `smb://user:pass@host/share` → `smb://user:***@host/share`
+     *  - `smb://user:pass@host/share` → `smb://host/share`
      *  - the MPD command echo `MPD <- password <secret>` → `MPD <- password ***`
      *  - assignment-style leaks `password=…` / `passwd: …` / `pwd=…` → `***`
      *
@@ -84,6 +84,7 @@ object DebugLog {
      * nothing secret and loses its closing bracket in the process.
      */
     private val scrubbers = listOf(
+        Regex("""(?i)(smb://)[^/\s?#]*@""") to "\$1",
         Regex("""(?i)([a-z][a-z0-9+.\-]*://[^/\s:@]*):[^@\s/]*@""") to "\$1:***@",
         // Mask the whole argument, not just its first word: a password may be quoted
         // and contain spaces, and the old \S+ left the rest of it in the log.
