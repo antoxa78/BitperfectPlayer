@@ -1839,7 +1839,7 @@ class MpdServer(private val context: Context) {
      */
     private fun parseSmbPlaylist(file: SmbFile): List<MediaItem> = try {
         file.getInputStream().use { PlaylistParser.parsePlaylistStream(file.name, it, file.parent) }
-            .let(::filterLocalItems)
+            .let { ApeMetadata.attachArtwork(context, filterLocalItems(it)) }
     } catch (e: Exception) {
         Log.w(TAG, "SMB playlist parse failed: ${sanitizeSmbUri(file.path)} (${e.javaClass.simpleName})")
         emptyList()
@@ -2247,7 +2247,7 @@ class MpdServer(private val context: Context) {
     /** One clipped item per CUE track, via the parser shared with the TV UI. */
     private fun parseCueFile(f: File): List<MediaItem> = try {
         FileInputStream(f).use { PlaylistParser.parseCueFromStream(it, f.parentFile?.absolutePath) }
-            .let(::filterLocalItems)
+            .let { ApeMetadata.attachArtwork(context, filterLocalItems(it)) }
     } catch (e: Exception) {
         Log.w(TAG, "cue read failed: ${f.path}", e); emptyList()
     }

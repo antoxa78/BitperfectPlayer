@@ -16,6 +16,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -141,6 +142,54 @@ class ApePlaybackTest {
         } finally {
             float.close()
             floatReader.close()
+        }
+    }
+
+    @Test
+    fun readsEmbeddedCoverArtWithoutChangingAudio() {
+        val file = copyAsset("cover.ape")
+        val reader = LocalSacdRandomAccess(file)
+        val decoder = ApeDecoder.open(reader)
+        try {
+            val art = decoder.readCoverArt()
+            assertNotNull("cover art was not exposed", art)
+            assertEquals(MONO_16_SHA256, sha256(readAll(decoder)))
+            assertArrayEquals(
+                byteArrayOf(0x89.toByte(), 0x50.toByte(), 0x4E.toByte(), 0x47.toByte(), 0x0D, 0x0A, 0x1A, 0x0A),
+                art!!.copyOfRange(0, 8),
+            )
+        } finally {
+            decoder.close()
+            reader.close()
+        }
+    }
+
+    @Test
+    fun aplLinkDecodesItsBlockRange() {
+        val apeFile = copyAsset("test16.ape")
+        val aplFile = copyAsset("test16.apl")
+        val fullReader = LocalSacdRandomAccess(apeFile)
+        val fullDecoder = ApeDecoder.open(fullReader)
+        val fullPcm = try {
+            readAll(fullDecoder)
+        } finally {
+            fullDecoder.close()
+            fullReader.close()
+        }
+
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val input = ApeSupport.openInput(Uri.fromFile(aplFile).toString(), context)
+        val rangeDecoder = ApeDecoder.open(input.access, input.startBlock, input.finishBlock)
+        try {
+            assertEquals(1_000L, rangeDecoder.info.totalBlocks)
+            val rangePcm = readAll(rangeDecoder)
+            assertArrayEquals(
+                fullPcm.copyOfRange(1_000 * 4, 2_000 * 4),
+                rangePcm,
+            )
+        } finally {
+            rangeDecoder.close()
+            input.access.close()
         }
     }
 

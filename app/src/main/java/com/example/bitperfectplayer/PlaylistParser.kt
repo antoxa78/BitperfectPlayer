@@ -258,7 +258,7 @@ object PlaylistParser {
             lower.endsWith(".wav")                -> MimeTypes.AUDIO_WAV
             lower.endsWith(".m4a") || lower.endsWith(".aac") -> MimeTypes.AUDIO_AAC
             lower.endsWith(".ogg")                -> MimeTypes.AUDIO_OGG
-            lower.endsWith(".ape") || lower.endsWith(".mac") -> "audio/x-ape"
+            lower.endsWith(".ape") || lower.endsWith(".mac") || lower.endsWith(".apl") -> "audio/x-ape"
             // Not used for routing (SacdMediaSourceFactory picks the WavPack/DSD
             // extractors by file name), but keeps every item's MIME type set.
             lower.endsWith(".wv") || lower.endsWith(".wvp") -> "audio/x-wavpack"

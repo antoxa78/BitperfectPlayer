@@ -57,6 +57,8 @@ internal class ApeDecoder private constructor(
 
     fun readTagsJson(): String = ApeBridge.nativeReadTags(handle)
 
+    fun readCoverArt(): ByteArray? = ApeBridge.nativeReadCoverArt(handle)
+
     fun close() {
         if (closed) return
         closed = true
@@ -67,8 +69,12 @@ internal class ApeDecoder private constructor(
         /** APE_FORMAT_FLAG_FLOATING_POINT from the Monkey's Audio SDK. */
         private const val FORMAT_FLAG_FLOATING_POINT = 1 shl 12
 
-        fun open(access: SacdRandomAccess): ApeDecoder {
-            val handle = ApeBridge.nativeOpen(access)
+        fun open(
+            access: SacdRandomAccess,
+            startBlock: Long = -1L,
+            finishBlock: Long = -1L,
+        ): ApeDecoder {
+            val handle = ApeBridge.nativeOpen(access, startBlock, finishBlock)
             if (handle == 0L) throw IOException("Unsupported or invalid Monkey's Audio file")
 
             val raw = ApeBridge.nativeInfo(handle)

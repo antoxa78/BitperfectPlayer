@@ -11,7 +11,7 @@ internal object ApeBridge {
         System.loadLibrary("bitperfectplayer")
     }
 
-    external fun nativeOpen(reader: SacdRandomAccess): Long
+    external fun nativeOpen(reader: SacdRandomAccess, startBlock: Long, finishBlock: Long): Long
 
     /** Returns [sampleRate, channels, bitsPerSample, blockAlign, totalBlocks,
      *  formatFlags, fileVersion, averageBitrate, lengthMs, bytesPerSample]. */
@@ -28,4 +28,7 @@ internal object ApeBridge {
 
     /** APEv2/ID3 fields as a small JSON object, or "{}" when untagged. */
     external fun nativeReadTags(handle: Long): String
+
+    /** Embedded APEv2 "Cover Art (front)" image bytes, or null. */
+    external fun nativeReadCoverArt(handle: Long): ByteArray?
 }

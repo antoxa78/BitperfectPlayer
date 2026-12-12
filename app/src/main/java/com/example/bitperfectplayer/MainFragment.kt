@@ -772,7 +772,8 @@ class MainFragment : BrowseSupportFragment() {
         startMs: Long = 0,
         endMs: Long = androidx.media3.common.C.TIME_UNSET,
         trackNumber: Int? = null,
-        discNumber: Int? = null
+        discNumber: Int? = null,
+        artwork: ByteArray? = null
     ): MediaItem {
         val metadataBuilder = MediaMetadata.Builder()
             .setTitle(title)
@@ -781,6 +782,9 @@ class MainFragment : BrowseSupportFragment() {
         
         if (artist.isNotEmpty()) {
             metadataBuilder.setArtist(artist)
+        }
+        artwork?.let {
+            metadataBuilder.setArtworkData(it, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
         }
 
         val builder = MediaItem.Builder()
@@ -1183,7 +1187,7 @@ class MainFragment : BrowseSupportFragment() {
                         // Fallback if buildChildDocumentsUriUsingTree fails (might not be a tree URI)
                         if (isPlayable(displayName)) {
                             val meta = MetadataUtils.getMetadata(context, uri)
-                            itemsToAdd.add(createMediaItem(meta.title ?: displayName, meta.artist ?: "", uri.toString()))
+                            itemsToAdd.add(createMediaItem(meta.title ?: displayName, meta.artist ?: "", uri.toString(), artwork = meta.artwork))
                         }
                     }
                 } else if (isPlayable(displayName)) {
@@ -1195,7 +1199,7 @@ class MainFragment : BrowseSupportFragment() {
                             itemsToAdd.addAll(parsed)
                         } else {
                             val meta = MetadataUtils.getMetadata(context, uri)
-                            itemsToAdd.add(createMediaItem(meta.title ?: displayName, meta.artist ?: "", uri.toString()))
+                            itemsToAdd.add(createMediaItem(meta.title ?: displayName, meta.artist ?: "", uri.toString(), artwork = meta.artwork))
                         }
                     } else if (lower.endsWith(".cue")) {
                         val basePath = uri.toString().substringBeforeLast("%2F")
@@ -1204,7 +1208,7 @@ class MainFragment : BrowseSupportFragment() {
                             itemsToAdd.addAll(parsed)
                         } else {
                             val meta = MetadataUtils.getMetadata(context, uri)
-                            itemsToAdd.add(createMediaItem(meta.title ?: displayName, meta.artist ?: "", uri.toString()))
+                            itemsToAdd.add(createMediaItem(meta.title ?: displayName, meta.artist ?: "", uri.toString(), artwork = meta.artwork))
                         }
                     } else if (lower.endsWith(".pls")) {
                         val basePath = uri.toString().substringBeforeLast("%2F")
@@ -1213,11 +1217,11 @@ class MainFragment : BrowseSupportFragment() {
                             itemsToAdd.addAll(parsed)
                         } else {
                             val meta = MetadataUtils.getMetadata(context, uri)
-                            itemsToAdd.add(createMediaItem(meta.title ?: displayName, meta.artist ?: "", uri.toString()))
+                            itemsToAdd.add(createMediaItem(meta.title ?: displayName, meta.artist ?: "", uri.toString(), artwork = meta.artwork))
                         }
                     } else {
                         val meta = MetadataUtils.getMetadata(context, uri)
-                        itemsToAdd.add(createMediaItem(meta.title ?: displayName, meta.artist ?: "", uri.toString(), trackNumber = meta.trackNumber, discNumber = meta.discNumber))
+                        itemsToAdd.add(createMediaItem(meta.title ?: displayName, meta.artist ?: "", uri.toString(), trackNumber = meta.trackNumber, discNumber = meta.discNumber, artwork = meta.artwork))
                     }
                 }
             }
@@ -1236,7 +1240,7 @@ class MainFragment : BrowseSupportFragment() {
                     itemsToAdd.addAll(parsed)
                 } else {
                     val meta = MetadataUtils.getMetadata(context, rootUri)
-                    itemsToAdd.add(createMediaItem(meta.title ?: name, meta.artist ?: "", rootUri.toString()))
+                    itemsToAdd.add(createMediaItem(meta.title ?: name, meta.artist ?: "", rootUri.toString(), artwork = meta.artwork))
                 }
             } else if (lowerName.endsWith(".cue")) {
                 val parsed = mainActivity.parseCue(rootUri)
@@ -1244,7 +1248,7 @@ class MainFragment : BrowseSupportFragment() {
                     itemsToAdd.addAll(parsed)
                 } else {
                     val meta = MetadataUtils.getMetadata(context, rootUri)
-                    itemsToAdd.add(createMediaItem(meta.title ?: name, meta.artist ?: "", rootUri.toString()))
+                    itemsToAdd.add(createMediaItem(meta.title ?: name, meta.artist ?: "", rootUri.toString(), artwork = meta.artwork))
                 }
             } else if (lowerName.endsWith(".pls")) {
                 val basePath = rootUri.toString().substringBeforeLast("%2F")
@@ -1878,13 +1882,13 @@ class MainFragment : BrowseSupportFragment() {
                                 } else {
                                     val uri = Uri.fromFile(file)
                                     val meta = MetadataUtils.getMetadata(context, uri)
-                                    itemsToAdd.add(createMediaItem(meta.title ?: file.name, meta.artist ?: "", uri.toString()))
+                                    itemsToAdd.add(createMediaItem(meta.title ?: file.name, meta.artist ?: "", uri.toString(), artwork = meta.artwork))
                                 }
                             }
                         } catch (e: Exception) {
                             val uri = Uri.fromFile(file)
                             val meta = MetadataUtils.getMetadata(context, uri)
-                            itemsToAdd.add(createMediaItem(meta.title ?: file.name, meta.artist ?: "", uri.toString()))
+                            itemsToAdd.add(createMediaItem(meta.title ?: file.name, meta.artist ?: "", uri.toString(), artwork = meta.artwork))
                         }
                     } else if (lower.endsWith(".cue")) {
                         try {
@@ -1895,13 +1899,13 @@ class MainFragment : BrowseSupportFragment() {
                                 } else {
                                     val uri = Uri.fromFile(file)
                                     val meta = MetadataUtils.getMetadata(context, uri)
-                                    itemsToAdd.add(createMediaItem(meta.title ?: file.name, meta.artist ?: "", uri.toString()))
+                                    itemsToAdd.add(createMediaItem(meta.title ?: file.name, meta.artist ?: "", uri.toString(), artwork = meta.artwork))
                                 }
                             }
                         } catch (e: Exception) {
                             val uri = Uri.fromFile(file)
                             val meta = MetadataUtils.getMetadata(context, uri)
-                            itemsToAdd.add(createMediaItem(meta.title ?: file.name, meta.artist ?: "", uri.toString()))
+                            itemsToAdd.add(createMediaItem(meta.title ?: file.name, meta.artist ?: "", uri.toString(), artwork = meta.artwork))
                         }
                     } else if (lower.endsWith(".pls")) {
                         try {
@@ -1912,18 +1916,18 @@ class MainFragment : BrowseSupportFragment() {
                                 } else {
                                     val uri = Uri.fromFile(file)
                                     val meta = MetadataUtils.getMetadata(context, uri)
-                                    itemsToAdd.add(createMediaItem(meta.title ?: file.name, meta.artist ?: "", uri.toString()))
+                                    itemsToAdd.add(createMediaItem(meta.title ?: file.name, meta.artist ?: "", uri.toString(), artwork = meta.artwork))
                                 }
                             }
                         } catch (e: Exception) {
                             val uri = Uri.fromFile(file)
                             val meta = MetadataUtils.getMetadata(context, uri)
-                            itemsToAdd.add(createMediaItem(meta.title ?: file.name, meta.artist ?: "", uri.toString()))
+                            itemsToAdd.add(createMediaItem(meta.title ?: file.name, meta.artist ?: "", uri.toString(), artwork = meta.artwork))
                         }
                     } else {
                         val uri = Uri.fromFile(file)
                         val meta = MetadataUtils.getMetadata(context, uri)
-                        itemsToAdd.add(createMediaItem(meta.title ?: file.name, meta.artist ?: "", uri.toString(), trackNumber = meta.trackNumber, discNumber = meta.discNumber))
+                        itemsToAdd.add(createMediaItem(meta.title ?: file.name, meta.artist ?: "", uri.toString(), trackNumber = meta.trackNumber, discNumber = meta.discNumber, artwork = meta.artwork))
                     }
                 }
             }
@@ -1955,7 +1959,7 @@ class MainFragment : BrowseSupportFragment() {
     }
 
     private fun isPlayable(filename: String): Boolean {
-        val extensions = listOf(".mp3", ".flac", ".wav", ".m4a", ".aac", ".ogg", ".wma", ".m3u", ".m3u8", ".pls", ".cue", ".ape", ".mac", ".iso", ".dsf", ".dff", ".wv")
+        val extensions = listOf(".mp3", ".flac", ".wav", ".m4a", ".aac", ".ogg", ".wma", ".m3u", ".m3u8", ".pls", ".cue", ".ape", ".mac", ".apl", ".iso", ".dsf", ".dff", ".wv")
         return extensions.any { filename.lowercase().endsWith(it) }
     }
 

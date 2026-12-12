@@ -34,6 +34,8 @@ import java.io.IOException
 @OptIn(UnstableApi::class)
 internal class ApeExtractor(
     private val access: SacdRandomAccess,
+    private val startBlock: Long = -1L,
+    private val finishBlock: Long = -1L,
 ) : Extractor {
 
     private var output: ExtractorOutput? = null
@@ -123,7 +125,7 @@ internal class ApeExtractor(
     }
 
     private fun openDecoder() {
-        val opened = ApeDecoder.open(access)
+        val opened = ApeDecoder.open(access, startBlock, finishBlock)
         decoder = opened
         info = opened.info
         pcmBuf = ByteArray(CHUNK_BLOCKS * opened.info.blockAlign)
@@ -177,7 +179,12 @@ internal class ApeExtractor(
 
         fun isApeUri(uriString: String?): Boolean {
             val s = uriString?.substringBefore('?')?.lowercase() ?: return false
-            return s.endsWith(".ape") || s.endsWith(".mac")
+            return s.endsWith(".ape") || s.endsWith(".mac") || s.endsWith(".apl")
+        }
+
+        fun isApeLinkUri(uriString: String?): Boolean {
+            val s = uriString?.substringBefore('?')?.lowercase() ?: return false
+            return s.endsWith(".apl")
         }
     }
 }
@@ -192,10 +199,10 @@ internal class ApeExtractor(
  */
 @OptIn(UnstableApi::class)
 internal class ApeProgressiveMediaExtractor(
-    private val openAccess: () -> SacdRandomAccess,
+    private val openInput: () -> ApeInput,
 ) : ProgressiveMediaExtractor {
 
-    private var access: SacdRandomAccess? = null
+    private var source: ApeInput? = null
     private var extractor: ApeExtractor? = null
     private var input: ExtractorInput? = null
     private var inputPosition = 0L
@@ -213,8 +220,12 @@ internal class ApeProgressiveMediaExtractor(
         input = DefaultExtractorInput(dataReader, position, length)
         inputPosition = position
         if (extractor == null) {
-            val reader = access ?: openAccess().also { access = it }
-            extractor = ApeExtractor(reader).also { it.init(output) }
+            val opened = source ?: openInput().also { source = it }
+            extractor = ApeExtractor(
+                opened.access,
+                opened.startBlock,
+                opened.finishBlock,
+            ).also { it.init(output) }
         }
     }
 
@@ -225,10 +236,10 @@ internal class ApeProgressiveMediaExtractor(
         extractor = null
         input = null
         try {
-            access?.close()
+            source?.access?.close()
         } catch (_: Exception) {
         }
-        access = null
+        source = null
     }
 
     override fun disableSeekingOnMp3Streams() {

@@ -255,7 +255,8 @@ std::string tagField(APE::IAPETag *tag, const APE::str_utfn *name) {
 } // namespace
 
 extern "C" JNIEXPORT jlong JNICALL
-Java_com_example_bitperfectplayer_ApeBridge_nativeOpen(JNIEnv *env, jobject, jobject reader) {
+Java_com_example_bitperfectplayer_ApeBridge_nativeOpen(
+    JNIEnv *env, jobject, jobject reader, jlong startBlock, jlong finishBlock) {
     if (!reader || !resolveReaderMethods(env)) return 0;
 
     JavaVM *vm = nullptr;
@@ -272,10 +273,22 @@ Java_com_example_bitperfectplayer_ApeBridge_nativeOpen(JNIEnv *env, jobject, job
     ctx->length = g_lengthMethod;
     ctx->io = new JavaApeIO(ctx);
 
+    // Create the info object first so an APE link (.apl) can pass the source
+    // file's start/finish block range into the decompressor. A normal .ape
+    // passes -1/-1 and decodes the whole file.
     int error = APE_ERROR_UNDEFINED;
-    ctx->decoder = CreateIAPEDecompressEx(ctx->io, &error);
+    APE::IAPEInfo *info = CreateIAPEInfo(&error, ctx->io);
+    if (!info || error != APE_ERROR_SUCCESS) {
+        LOGE("CreateIAPEInfo failed: %d", error);
+        delete info;
+        destroyCtx(env, ctx);
+        return 0;
+    }
+    ctx->decoder = CreateIAPEDecompressEx2(
+        info, static_cast<int>(startBlock), static_cast<int>(finishBlock), &error);
     if (!ctx->decoder || error != APE_ERROR_SUCCESS) {
-        LOGE("CreateIAPEDecompressEx failed: %d", error);
+        LOGE("CreateIAPEDecompressEx2(%lld, %lld) failed: %d",
+             static_cast<long long>(startBlock), static_cast<long long>(finishBlock), error);
         destroyCtx(env, ctx);
         return 0;
     }
@@ -289,11 +302,13 @@ Java_com_example_bitperfectplayer_ApeBridge_nativeOpen(JNIEnv *env, jobject, job
     ctx->bitsPerSample = static_cast<int>(ctx->decoder->GetInfo(APE::IAPEDecompress::APE_INFO_BITS_PER_SAMPLE));
     ctx->bytesPerSample = static_cast<int>(ctx->decoder->GetInfo(APE::IAPEDecompress::APE_INFO_BYTES_PER_SAMPLE));
     ctx->blockAlign = static_cast<int>(ctx->decoder->GetInfo(APE::IAPEDecompress::APE_INFO_BLOCK_ALIGN));
-    ctx->totalBlocks = ctx->decoder->GetInfo(APE::IAPEDecompress::APE_INFO_TOTAL_BLOCKS);
+    // DECOMPRESS_* reflects an APE link's block range; the INFO_* variants
+    // describe the whole source image.
+    ctx->totalBlocks = ctx->decoder->GetInfo(APE::IAPEDecompress::APE_DECOMPRESS_TOTAL_BLOCKS);
     ctx->formatFlags = static_cast<int>(ctx->decoder->GetInfo(APE::IAPEDecompress::APE_INFO_FORMAT_FLAGS));
     ctx->fileVersion = static_cast<int>(ctx->decoder->GetInfo(APE::IAPEDecompress::APE_INFO_FILE_VERSION));
-    ctx->averageBitrate = static_cast<int>(ctx->decoder->GetInfo(APE::IAPEDecompress::APE_INFO_AVERAGE_BITRATE));
-    ctx->lengthMs = static_cast<int>(ctx->decoder->GetInfo(APE::IAPEDecompress::APE_INFO_LENGTH_MS));
+    ctx->averageBitrate = static_cast<int>(ctx->decoder->GetInfo(APE::IAPEDecompress::APE_DECOMPRESS_AVERAGE_BITRATE));
+    ctx->lengthMs = static_cast<int>(ctx->decoder->GetInfo(APE::IAPEDecompress::APE_DECOMPRESS_LENGTH_MS));
 
     if (ctx->sampleRate <= 0 || ctx->channels <= 0 || ctx->bitsPerSample <= 0 ||
         ctx->blockAlign <= 0 || ctx->totalBlocks <= 0) {
@@ -376,6 +391,40 @@ Java_com_example_bitperfectplayer_ApeBridge_nativeSeek(
 extern "C" JNIEXPORT void JNICALL
 Java_com_example_bitperfectplayer_ApeBridge_nativeClose(JNIEnv *env, jobject, jlong handle) {
     destroyCtx(env, handleToCtx(handle));
+}
+
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_com_example_bitperfectplayer_ApeBridge_nativeReadCoverArt(
+    JNIEnv *env, jobject, jlong handle) {
+    ApeCtx *ctx = handleToCtx(handle);
+    if (!ctx || !ctx->decoder) return nullptr;
+    APE::IAPETag *tag = ctx->decoder->GetTag();
+    if (!tag) return nullptr;
+    try {
+        APE::IAPETagField *field = tag->GetTagField(L"Cover Art (front)");
+        if (!field) return nullptr;
+        const int size = field->GetFieldValueSize();
+        const char *value = field->GetFieldValue();
+        if (!value || size <= 1) return nullptr;
+
+        // APEv2 binary cover art is [extension bytes][NUL][image bytes].
+        int offset = 0;
+        while (offset < size && value[offset] != 0) offset++;
+        if (offset >= size - 1) return nullptr;
+        offset++;
+        const int bytes = size - offset;
+        if (bytes <= 0 || bytes > 8 * 1024 * 1024) return nullptr;
+
+        jbyteArray result = env->NewByteArray(bytes);
+        if (result) {
+            env->SetByteArrayRegion(result, 0, bytes,
+                                    reinterpret_cast<const jbyte *>(value + offset));
+        }
+        return result;
+    } catch (...) {
+        LOGE("APE cover-art read failed");
+        return nullptr;
+    }
 }
 
 extern "C" JNIEXPORT jstring JNICALL

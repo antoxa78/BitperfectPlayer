@@ -156,7 +156,7 @@ class SacdMediaSourceFactory(
                                   position: Long, length: Long, output: androidx.media3.extractor.ExtractorOutput) {
                     val selected = extractor ?: when {
                         WavPackExtractor.isWavPackUri(name) -> WavPackProgressiveMediaExtractor { WavPackSupport.openAccess(uri, context) }
-                        ApeSupport.isApeUri(name) -> ApeProgressiveMediaExtractor { ApeSupport.openAccess(uri, context) }
+                        ApeSupport.isApeUri(name) -> ApeProgressiveMediaExtractor { ApeSupport.openInput(uri, context) }
                         else -> androidx.media3.exoplayer.source.BundledExtractorsAdapter(
                             if (DsdFileExtractor.isDsdFileUri(name)) ExtractorsFactory { arrayOf(DsdFileExtractor(dopActive())) }
                             else androidx.media3.extractor.DefaultExtractorsFactory().setConstantBitrateSeekingEnabled(true))
@@ -213,7 +213,7 @@ class SacdMediaSourceFactory(
         val factory = ProgressiveMediaSource.Factory(
             DataSource.Factory { PassthroughDataSource() },
             ProgressiveMediaExtractor.Factory {
-                ApeProgressiveMediaExtractor { ApeSupport.openAccess(uri, context) }
+                ApeProgressiveMediaExtractor { ApeSupport.openInput(uri, context) }
             }
         )
         loadErrorHandlingPolicy?.let { factory.setLoadErrorHandlingPolicy(it) }

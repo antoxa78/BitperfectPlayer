@@ -61,6 +61,8 @@ class NowPlayingActivity : BaseActivity() {
 
         private val CLEANUP_REGEX = Regex("(?i)(\\s*\\(.*?remaster.*?\\)|\\s*\\[.*?explicit.*?\\]|\\s*\\(.*?live.*?\\)|\\s*\\(.*?feat.*?\\)|\\s*-\\s*single|\\s*-\\s*ep)")
         private val FOLDER_ART_NAMES = arrayOf("folder.jpg", "cover.jpg", "album.jpg", "folder.png", "cover.png", "album.png", "front.jpg")
+        // EAC/CUETools rips commonly keep artwork in a Covers/ subfolder.
+        private val FOLDER_ART_DIRS = arrayOf("", "Covers/", "Artwork/", "Scans/")
 
         /** Accent colours of all themes, indexed by theme id (see [ColorThemes]). */
         val THEME_COLORS: IntArray get() = ColorThemes.ALL.map { it.accent }.toIntArray()
@@ -970,21 +972,25 @@ class NowPlayingActivity : BaseActivity() {
             if (uriString.startsWith("smb://")) {
                 val smbFile = SmbFile(uriString, SmbContext.getContextForUri(uriString))
                 val parent = smbFile.parent ?: return null
-                for (name in FOLDER_ART_NAMES) {
-                    try {
-                        val artFile = SmbFile(parent + name, SmbContext.getContextForUri(uriString))
-                        if (artFile.exists()) {
-                            artFile.getInputStream().use { input -> Artwork.read(input)?.let(Artwork::decode) }?.let { return it }
-                        }
-                    } catch (_: Exception) {}
+                for (dir in FOLDER_ART_DIRS) {
+                    for (name in FOLDER_ART_NAMES) {
+                        try {
+                            val artFile = SmbFile(parent + dir + name, SmbContext.getContextForUri(uriString))
+                            if (artFile.exists()) {
+                                artFile.getInputStream().use { input -> Artwork.read(input)?.let(Artwork::decode) }?.let { return it }
+                            }
+                        } catch (_: Exception) {}
+                    }
                 }
             } else if (uriString.startsWith("file://") || uriString.startsWith("/")) {
                 val file = java.io.File(localPathFor(uriString))
                 val parent = file.parentFile ?: return null
-                for (name in FOLDER_ART_NAMES) {
-                    val artFile = java.io.File(parent, name)
-                    if (artFile.exists()) {
-                        artFile.inputStream().use { input -> Artwork.read(input)?.let(Artwork::decode) }?.let { return it }
+                for (dir in FOLDER_ART_DIRS) {
+                    for (name in FOLDER_ART_NAMES) {
+                        val artFile = java.io.File(parent, dir + name)
+                        if (artFile.exists()) {
+                            artFile.inputStream().use { input -> Artwork.read(input)?.let(Artwork::decode) }?.let { return it }
+                        }
                     }
                 }
             } else if (uriString.startsWith("content://")) {
@@ -1337,7 +1343,7 @@ class NowPlayingActivity : BaseActivity() {
                 when {
                     lo.endsWith(".iso") -> { try { val a = LocalSacdRandomAccess(f); val r = SacdSupport.buildTrackMediaItems(a, SacdSupport.AREA_STEREO, null, fu.toString()); a.close(); r.onSuccess { android.util.Log.i("SacdAdd", "local iso ${f.path} -> ${it.size} items") }; r.onFailure { android.util.Log.w("SacdAdd", "local iso ${f.path} failed", it) }; items.addAll(r.getOrDefault(emptyList())) } catch (e: Exception) { android.util.Log.w("SacdAdd", "local iso ${f.path} threw", e); e.printStackTrace() } }
                     lo.endsWith(".m3u")||lo.endsWith(".m3u8") -> { val p = try { java.io.FileInputStream(f).use { parseM3uLocal(it, fu) } } catch (e: Exception) { emptyList() }; if (p.isNotEmpty()) items.addAll(p) else items.add(buildMediaItem(f, fu)) }
-                    lo.endsWith(".cue") -> { val p = try { java.io.FileInputStream(f).use { PlaylistParser.parseCueFromStream(it, f.parent) } } catch (e: Exception) { emptyList() }; if (p.isNotEmpty()) items.addAll(p) else items.add(buildMediaItem(f, fu)) }
+                    lo.endsWith(".cue") -> { val p = try { java.io.FileInputStream(f).use { PlaylistParser.parseCueFromStream(it, f.parent) } } catch (e: Exception) { emptyList() }; if (p.isNotEmpty()) items.addAll(ApeMetadata.attachArtwork(this, p)) else items.add(buildMediaItem(f, fu)) }
                     lo.endsWith(".pls") -> { val p = try { java.io.FileInputStream(f).use { parsePlsLocal(it, fu) } } catch (e: Exception) { emptyList() }; if (p.isNotEmpty()) items.addAll(p) else items.add(buildMediaItem(f, fu)) }
                     else -> items.add(buildMediaItem(f, fu))
                 }
@@ -1382,6 +1388,11 @@ class NowPlayingActivity : BaseActivity() {
                     .setAlbumTitle(meta.album ?: "")
                     .setTrackNumber(meta.trackNumber)
                     .setDiscNumber(meta.discNumber)
+                    .apply {
+                        meta.artwork?.let {
+                            setArtworkData(it, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
+                        }
+                    }
                     .build()
             )
             .build()
@@ -1389,7 +1400,7 @@ class NowPlayingActivity : BaseActivity() {
 
     private fun mimeTypeFor(uriString: String): String? = PlaylistParser.mimeTypeFor(uriString)
 
-    private fun isPlayable(name: String) = listOf(".mp3",".flac",".wav",".m4a",".aac",".ogg",".wma",".m3u",".m3u8",".pls",".cue",".ape",".mac",".iso",".wv",".dsf",".dff").any { name.lowercase().endsWith(it) }
+    private fun isPlayable(name: String) = listOf(".mp3",".flac",".wav",".m4a",".aac",".ogg",".wma",".m3u",".m3u8",".pls",".cue",".ape",".mac",".apl",".iso",".wv",".dsf",".dff").any { name.lowercase().endsWith(it) }
 
     private fun getThemeColor(): Int = ColorThemes.current(this).accent
 }

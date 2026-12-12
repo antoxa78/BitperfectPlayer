@@ -241,6 +241,11 @@ class MainActivity : BaseActivity() {
                     .setTitle(meta.title ?: uri.lastPathSegment ?: "Unknown")
                     .setArtist(meta.artist ?: "")
                     .setAlbumTitle(meta.album ?: "")
+                    .apply {
+                        meta.artwork?.let {
+                            setArtworkData(it, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
+                        }
+                    }
                     .build()
             )
             .build()
@@ -393,5 +398,5 @@ class MainActivity : BaseActivity() {
     }
 
     fun parseCueFromStream(inputStream: java.io.InputStream, basePath: String?): List<MediaItem> =
-        PlaylistParser.parseCueFromStream(inputStream, basePath)
+        ApeMetadata.attachArtwork(this, PlaylistParser.parseCueFromStream(inputStream, basePath))
 }

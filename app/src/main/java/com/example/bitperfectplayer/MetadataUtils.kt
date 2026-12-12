@@ -11,7 +11,9 @@ data class BasicMetadata(
     /** Track number from the tags ("3" or "3/12" → 3), null when untagged. */
     val trackNumber: Int? = null,
     /** Disc number from the tags ("2" or "2/3" → 2), null when untagged. */
-    val discNumber: Int? = null
+    val discNumber: Int? = null,
+    /** Embedded front-cover image (currently APEv2/APE), if present. */
+    val artwork: ByteArray? = null
 )
 
 object MetadataUtils {
