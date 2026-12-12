@@ -1,5 +1,22 @@
 # Changelog
 
+## 3.2.0-beta12 - 2026-12-12
+
+### Added
+
+- **Monkey's Audio (`.ape` / `.mac`) playback.** The official Monkey's Audio SDK 13.61 is vendored as a decoder-only native library and wrapped by a Media3 extractor that emits raw PCM through the normal bit-perfect pipeline. APE files work from local storage, SMB shares and `content://` documents, including seeking, 8/16/24/32-bit integer and 32-bit float sources, mono/stereo/multichannel files and legacy APE versions. CUE sheets over whole-album APE images play clipped per-track slices. APEv2/ID3 title, artist, album, track and disc tags are read for the UI and MPD library, and `.mac` is accepted wherever `.ape` is.
+- Local APE tests (bit-exact PCM, repeated random seeks, 24-bit, float, mono, truncated files), real SMB APE/CUE playback tests and an MPD/PlaybackService integration test.
+
+### Fixed
+
+- **First launch after an install could crash with `No System TLS: BKS not found`.** BouncyCastle is now registered before OkHttp initializes its TLS platform.
+- **The WavPack descriptor-retention test compared `/proc/self/fd` targets literally**, so it failed when the kernel resolved `/data/user/0/...` to `/data/data/...`. The test now compares canonical paths.
+
+### Build
+
+- `versionCode` 81, `versionName` `3.2.0-beta12`.
+- Signed release APK: `Bitperfect-Player3.2.0-beta12.release.apk`.
+
 ## 3.2.0-beta10 - 2026-11-27
 
 ### Fixed

@@ -16,7 +16,7 @@ Enjoying the app? A small donation is greatly appreciated and helps keep the pro
 
 ## Features
 
-*   **Bit-Perfect Audio**: Bypasses system mixers where possible to ensure high-resolution audio (FLAC, WAV, etc.) reaches your DAC as intended.
+*   **Bit-Perfect Audio**: Bypasses system mixers where possible to ensure high-resolution audio (FLAC, WAV, Monkey's Audio/APE, WavPack, DSD, etc.) reaches your DAC as intended.
 *   **SMB/Network Shares**: Stream your entire library directly from your PC, NAS, or server using SMB (jcifs-ng).
 *   **Android TV Optimized**: A fully native Leanback interface designed for 1080p and 4K displays, controllable entirely by a standard TV remote.
 *   **Internal File Explorer**: Robust file browsing that works even on Android TV 14, providing access to internal storage when system pickers are missing.
@@ -62,6 +62,7 @@ Built using Kotlin, AndroidX Media3 (ExoPlayer), and Leanback.
 *   `androidx.media3:media3-exoplayer`
 *   `androidx.leanback:leanback`
 *   `eu.agno3.jcifs:jcifs-ng`
+*   Monkey's Audio SDK (MACLib) for `.ape` / `.mac` playback (BSD-3-Clause)
 
 ---
 
