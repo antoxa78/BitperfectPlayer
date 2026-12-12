@@ -2932,6 +2932,12 @@ class PlaybackService : MediaSessionService() {
         // auto-resume waits for the answer (runWhenUsbPermissionSettled).
         requestUsbPermissionIfNeeded("service start")
 
+        // Register BouncyCastle (BKS) before OkHttp initializes its TLS platform.
+        // Doing this after OkHttp is built makes cold starts fail with
+        // "No System TLS: BKS not found" when OkHttp opts into BKS on this
+        // Android build; prewarm also builds the jcifs context (~17ms).
+        SmbContext.prewarm()
+
         val httpClient = OkHttpClient.Builder()
             .connectTimeout(HTTP_TIMEOUT_SECS, TimeUnit.SECONDS)
             .readTimeout(HTTP_TIMEOUT_SECS, TimeUnit.SECONDS)
@@ -3026,12 +3032,6 @@ class PlaybackService : MediaSessionService() {
             })
             .build()
 
-        // Build the jcifs SMB context off the main thread so the first media-source
-        // creation (which can run on the main thread during addMediaItems) is cheap.
-        // This must happen AFTER the OkHttpClient is built: pre-warming registers the
-        // BouncyCastle provider, and doing that concurrently with OkHttp's TLS setup
-        // makes SSLContext.init fail with "BKS not found".
-        Thread { SmbContext.prewarm() }.start()
         mainHandler.post(savePositionRunnable)
 
         // Restore the saved queue right away (before the MPD server is reachable)
