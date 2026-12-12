@@ -18,7 +18,7 @@ class MpdLibrary(private val context: Context) {
     companion object {
         private const val TAG = "MpdLibrary"
         private val AUDIO_EXT = listOf(
-            ".mp3", ".flac", ".wav", ".m4a", ".aac", ".ogg", ".wma", ".ape", ".opus", ".iso",
+            ".mp3", ".flac", ".wav", ".m4a", ".aac", ".ogg", ".wma", ".ape", ".mac", ".opus", ".iso",
             ".dsf", ".dff", ".wv"
         )
         fun isAudioFile(name: String): Boolean = AUDIO_EXT.any { name.lowercase().endsWith(it) }
@@ -267,6 +267,24 @@ class MpdLibrary(private val context: Context) {
 
     private fun extract(f: File): Track {
         val fallbackTitle = f.nameWithoutExtension
+
+        // MediaMetadataRetriever cannot read Monkey's Audio tags or duration.
+        if (ApeSupport.isApeUri(f.name)) {
+            ApeMetadata.read(context, Uri.fromFile(f))?.let { ape ->
+                return Track(
+                    path = f.absolutePath,
+                    title = ape.metadata.title ?: fallbackTitle,
+                    artist = ape.metadata.artist ?: "",
+                    albumArtist = "",
+                    album = ape.metadata.album ?: "",
+                    genre = "",
+                    trackNo = ape.metadata.trackNumber ?: 0,
+                    durationSec = (ape.durationMs / 1000L).toInt(),
+                    lastModified = f.lastModified()
+                )
+            }
+        }
+
         val mmr = MediaMetadataRetriever()
         return try {
             mmr.setDataSource(f.absolutePath)

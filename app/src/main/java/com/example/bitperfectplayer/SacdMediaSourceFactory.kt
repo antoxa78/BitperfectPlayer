@@ -30,8 +30,9 @@ import androidx.media3.extractor.ExtractorsFactory
  * [PlaybackService.isDopOutputActive] each time a track starts loading.
  *
  * WavPack (.wv) files are routed here too, to [WavPackExtractor], because Media3 has no
- * WavPack extractor. Like the DSD check this is a filename test, so content:// URIs are
- * resolved through the provider first.
+ * WavPack extractor. Monkey's Audio (.ape/.mac) is routed to [ApeExtractor] for the same
+ * reason. Like the DSD check these are filename tests, so content:// URIs are resolved
+ * through the provider first; an explicitly supplied audio/x-ape MIME is also honored.
  */
 @OptIn(UnstableApi::class)
 class SacdMediaSourceFactory(
@@ -75,6 +76,11 @@ class SacdMediaSourceFactory(
         if (dsf != null && WavPackSupport.canOpen(uri, context) &&
             WavPackExtractor.isWavPackUri(uri)) {
             return createWavPackSource(mediaItem, uri)
+        }
+        val mimeType = mediaItem.localConfiguration?.mimeType
+        if (ApeSupport.canOpen(uri, context) &&
+            (ApeSupport.isApeUri(uri) || ApeSupport.isApeMime(mimeType))) {
+            return createApeSource(mediaItem, uri)
         }
         if (dsf != null && context != null && uri.startsWith("content://") &&
             Util.inferContentTypeForUriAndMimeType(Uri.parse(uri), mediaItem.localConfiguration?.mimeType) == C.CONTENT_TYPE_OTHER &&
@@ -130,7 +136,11 @@ class SacdMediaSourceFactory(
                     active?.addTransferListener(listener)
                 }
                 override fun open(dataSpec: DataSpec): Long {
-                    val source = if (WavPackExtractor.isWavPackUri(name)) WavPackPassthroughDataSource() else dsf.createDataSource()
+                    val source = if (WavPackExtractor.isWavPackUri(name) || ApeSupport.isApeUri(name)) {
+                        PassthroughDataSource()
+                    } else {
+                        dsf.createDataSource()
+                    }
                     active = source
                     listeners.forEach(source::addTransferListener)
                     return source.open(dataSpec)
@@ -146,6 +156,7 @@ class SacdMediaSourceFactory(
                                   position: Long, length: Long, output: androidx.media3.extractor.ExtractorOutput) {
                     val selected = extractor ?: when {
                         WavPackExtractor.isWavPackUri(name) -> WavPackProgressiveMediaExtractor { WavPackSupport.openAccess(uri, context) }
+                        ApeSupport.isApeUri(name) -> ApeProgressiveMediaExtractor { ApeSupport.openAccess(uri, context) }
                         else -> androidx.media3.exoplayer.source.BundledExtractorsAdapter(
                             if (DsdFileExtractor.isDsdFileUri(name)) ExtractorsFactory { arrayOf(DsdFileExtractor(dopActive())) }
                             else androidx.media3.extractor.DefaultExtractorsFactory().setConstantBitrateSeekingEnabled(true))
@@ -193,6 +204,22 @@ class SacdMediaSourceFactory(
         return maybeClip(mediaItem, factory.createMediaSource(mediaItem))
     }
 
+    /**
+     * Monkey's Audio has the same ownership shape as WavPack: the SDK reads
+     * through its own [SacdRandomAccess], so the DataSource is a pass-through
+     * and the extractor wrapper advances Media3's load-control position.
+     */
+    private fun createApeSource(mediaItem: MediaItem, uri: String): MediaSource {
+        val factory = ProgressiveMediaSource.Factory(
+            DataSource.Factory { PassthroughDataSource() },
+            ProgressiveMediaExtractor.Factory {
+                ApeProgressiveMediaExtractor { ApeSupport.openAccess(uri, context) }
+            }
+        )
+        loadErrorHandlingPolicy?.let { factory.setLoadErrorHandlingPolicy(it) }
+        return maybeClip(mediaItem, factory.createMediaSource(mediaItem))
+    }
+
     private fun createSacdSource(info: SacdSupport.TrackInfo, mediaItem: MediaItem): MediaSource {
         // Each extractor instance owns its own reader (and closes it in release()),
         // so two periods of the same source never share an SMB connection.
@@ -214,12 +241,12 @@ class SacdMediaSourceFactory(
 }
 
 /**
- * DataSource for WavPack playback. The extractor drives all file I/O itself through a
- * [SacdRandomAccess] (it has to, to seek), so this only has to expose a valid stream
- * without reading.
+ * DataSource for formats whose extractor drives all file I/O itself through a
+ * [SacdRandomAccess] (WavPack, Monkey's Audio). The extractor has to own the
+ * reads to seek, so this only has to expose a valid stream without reading.
  */
 @OptIn(UnstableApi::class)
-class WavPackPassthroughDataSource : BaseDataSource(false) {
+open class PassthroughDataSource : BaseDataSource(false) {
     private var opened = false
 
     override fun open(dataSpec: DataSpec): Long {
@@ -241,6 +268,10 @@ class WavPackPassthroughDataSource : BaseDataSource(false) {
         }
     }
 }
+
+/** Kept as a named type for the existing WavPack tests and call sites. */
+@OptIn(UnstableApi::class)
+class WavPackPassthroughDataSource : PassthroughDataSource()
 
 /**
  * DataSource for SACD playback. The extractor drives all ISO I/O itself through

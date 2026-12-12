@@ -1389,7 +1389,7 @@ class NowPlayingActivity : BaseActivity() {
 
     private fun mimeTypeFor(uriString: String): String? = PlaylistParser.mimeTypeFor(uriString)
 
-    private fun isPlayable(name: String) = listOf(".mp3",".flac",".wav",".m4a",".aac",".ogg",".wma",".m3u",".m3u8",".pls",".cue",".ape",".iso",".wv",".dsf",".dff").any { name.lowercase().endsWith(it) }
+    private fun isPlayable(name: String) = listOf(".mp3",".flac",".wav",".m4a",".aac",".ogg",".wma",".m3u",".m3u8",".pls",".cue",".ape",".mac",".iso",".wv",".dsf",".dff").any { name.lowercase().endsWith(it) }
 
     private fun getThemeColor(): Int = ColorThemes.current(this).accent
 }

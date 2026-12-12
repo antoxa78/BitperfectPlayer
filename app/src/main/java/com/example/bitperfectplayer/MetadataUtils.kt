@@ -16,6 +16,13 @@ data class BasicMetadata(
 
 object MetadataUtils {
     fun getMetadata(context: Context, uri: Uri): BasicMetadata {
+        // Android's MediaMetadataRetriever has no APE parser. Read APEv2/ID3
+        // fields through the Monkey's Audio SDK instead, then fall through to
+        // the platform retriever for every other format.
+        if (ApeSupport.isApeUri(uri.toString())) {
+            return ApeMetadata.read(context, uri)?.metadata ?: BasicMetadata(null, null, null)
+        }
+
         val retriever = MediaMetadataRetriever()
         return try {
             retriever.setDataSource(context, uri)

@@ -25,7 +25,11 @@ object WavPackSupport {
     }
 
     /** Called on the loader thread; open failures are reported through its normal retry policy. */
-    fun openAccess(uri: String, context: Context?): SacdRandomAccess = try {
+    fun openAccess(
+        uri: String,
+        context: Context?,
+        description: String = "WavPack",
+    ): SacdRandomAccess = try {
         when {
             uri.startsWith("smb://", ignoreCase = true) ->
                 SmbSacdRandomAccess(SmbFile(uri, SmbContext.getContextForUri(uri)))
@@ -42,7 +46,7 @@ object WavPackSupport {
             }
         }
     } catch (e: Exception) {
-        throw IOException("Cannot open WavPack source ${SmbUris.publicPath(uri)}: ${e.javaClass.simpleName}")
+        throw IOException("Cannot open $description source ${SmbUris.publicPath(uri)}: ${e.javaClass.simpleName}")
     }
 
     private fun openContent(uri: String, context: Context?): SacdRandomAccess {

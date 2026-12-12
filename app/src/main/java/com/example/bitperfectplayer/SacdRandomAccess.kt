@@ -3,6 +3,7 @@ package com.example.bitperfectplayer
 import android.content.res.AssetFileDescriptor
 import android.system.ErrnoException
 import android.system.Os
+import android.system.OsConstants
 import jcifs.smb.SmbFile
 import jcifs.smb.SmbRandomAccessFile
 import java.io.IOException
@@ -107,7 +108,16 @@ class ContentResolverRandomAccess(
     private val afd: AssetFileDescriptor,
 ) : SacdRandomAccess {
     private val startOffset = afd.startOffset
-    private val assetLength = afd.length
+    private val assetLength = if (afd.length >= 0) {
+        afd.length
+    } else {
+        // Some document providers hand out an AssetFileDescriptor with an
+        // unknown length. APE (and the SDK's header parser) needs a real size;
+        // pread() ignores the descriptor offset, so lseek is safe here.
+        runCatching {
+            Os.lseek(afd.fileDescriptor, 0, OsConstants.SEEK_END) - startOffset
+        }.getOrDefault(-1L)
+    }
 
     @Synchronized
     override fun read(offset: Long, buffer: ByteArray, length: Int): Int {
