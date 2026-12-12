@@ -68,7 +68,11 @@ class WavPackPlaybackTest {
         val factory = SacdMediaSourceFactory(DefaultMediaSourceFactory(ds), dataSourceFactory = ds)
         val item = MediaItem.fromUri(Uri.fromFile(file))
         fun descriptors() = File("/proc/self/fd").listFiles()!!.count {
-            runCatching { android.system.Os.readlink(it.path) }.getOrNull() == file.absolutePath
+            val target = runCatching { android.system.Os.readlink(it.path) }.getOrNull()
+            target != null && runCatching {
+                // /proc/self/fd may resolve /data/user/0/... to /data/data/...
+                File(target).canonicalPath == file.canonicalPath
+            }.getOrDefault(false)
         }
         file.inputStream().use { assertEquals(1, descriptors()) }
         val sources = List(128) { factory.createMediaSource(item) }
