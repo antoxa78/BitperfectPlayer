@@ -5,7 +5,8 @@
 ### Added
 
 - **Monkey's Audio (`.ape` / `.mac`) playback.** The official Monkey's Audio SDK 13.61 is vendored as a decoder-only native library and wrapped by a Media3 extractor that emits raw PCM through the normal bit-perfect pipeline. APE files work from local storage, SMB shares and `content://` documents, including seeking, 8/16/24/32-bit integer and 32-bit float sources, mono/stereo/multichannel files and legacy APE versions. CUE sheets over whole-album APE images play clipped per-track slices. APEv2/ID3 title, artist, album, track and disc tags are read for the UI and MPD library, and `.mac` is accepted wherever `.ape` is.
-- Local APE tests (bit-exact PCM, repeated random seeks, 24-bit, float, mono, truncated files), real SMB APE/CUE playback tests and an MPD/PlaybackService integration test.
+- **APE link files (`.apl`) and embedded cover art.** Link files resolve their relative source image and block range on local paths and SMB shares; embedded APEv2 front-cover art is attached to direct tracks and all tracks of a CUE album. Folder-art fallback now also checks `Covers/`, `Artwork/` and `Scans/` subfolders.
+- Local APE tests (bit-exact PCM, repeated random seeks, 24-bit, float, mono, truncated files, `.apl` ranges, embedded cover art), real SMB APE/CUE playback tests and an MPD/PlaybackService integration test. Verified on both arm64 and armeabi-v7a.
 
 ### Fixed
 
