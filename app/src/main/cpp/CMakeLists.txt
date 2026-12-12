@@ -1,14 +1,18 @@
 cmake_minimum_required(VERSION 3.22.1)
 
-project(bitperfectplayer_sacd C)
+project(bitperfectplayer_sacd C CXX)
 
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_STANDARD 11)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 add_compile_options(-ffunction-sections -fdata-sections)
 add_compile_options(-fvisibility=hidden)
 
 set(THIRD_PARTY ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+
+add_subdirectory(${THIRD_PARTY}/mac ape_decoder)
 
 include_directories(
     ${CMAKE_CURRENT_SOURCE_DIR}/bridge
@@ -55,9 +59,11 @@ add_library(bitperfectplayer SHARED
     ${CMAKE_CURRENT_SOURCE_DIR}/bridge/sacd_pcm.c
     ${CMAKE_CURRENT_SOURCE_DIR}/bridge/dsd_conv.c
     ${CMAKE_CURRENT_SOURCE_DIR}/jni/sacd_jni.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/jni/ape_jni.cpp
 )
 
 target_link_libraries(bitperfectplayer
+    ape_decoder
     log
     m
 )

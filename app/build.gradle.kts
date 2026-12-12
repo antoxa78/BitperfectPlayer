@@ -45,6 +45,15 @@ android {
             // leaves no unbuilt code path.
             abiFilters += listOf("armeabi-v7a", "arm64-v8a")
         }
+
+        externalNativeBuild {
+            cmake {
+                // The Monkey's Audio decoder is C++; link the STL into
+                // libbitperfectplayer.so so the APK does not need an extra
+                // libc++_shared.so.
+                arguments.add("-DANDROID_STL=c++_static")
+            }
+        }
     }
 
     externalNativeBuild {
