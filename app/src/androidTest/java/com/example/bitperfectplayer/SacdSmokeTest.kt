@@ -18,6 +18,7 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 
@@ -65,9 +66,10 @@ class SacdSmokeTest {
         }
         val root = SmbFile(isoDir, cc)
         val found = scan(root) ?: SmbFile(shareRoot, cc).let { scan(it) }
-            ?: error("no .iso found under $shareRoot (credentials from SmbShares prefs)")
-        android.util.Log.i("SacdSmokeTest", "found ISO: ${found.path} (${found.length()} bytes)")
-        return found
+        assumeTrue("SACD test ISO is not reachable under $shareRoot", found != null)
+        val iso = found!!
+        android.util.Log.i("SacdSmokeTest", "found ISO: ${iso.path} (${iso.length()} bytes)")
+        return iso
     }
 
     @Test

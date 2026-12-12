@@ -9,6 +9,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import jcifs.smb.SmbFile
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 
@@ -61,7 +62,9 @@ class SacdPlaybackPipelineTest {
             }
             return null
         }
-        return scan(SmbFile(isoDir, cc)) ?: error("no .iso under $isoDir")
+        val found = scan(SmbFile(isoDir, cc))
+        assumeTrue("SACD test ISO is not reachable under $isoDir", found != null)
+        return found!!
     }
 
     private fun buildFactory(app: android.content.Context): SacdMediaSourceFactory {
