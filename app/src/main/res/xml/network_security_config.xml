@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Bitperfect Player streams from local files, SMB shares, and arbitrary
+         user-supplied HTTP(S) internet radio URLs. Many radio stations —
+         including FLAC streams — are HTTP-only and their hosts cannot be listed
+         in advance, so cleartext HTTP must be permitted globally. -->
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

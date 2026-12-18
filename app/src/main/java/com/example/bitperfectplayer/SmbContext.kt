@@ -5,6 +5,7 @@ import jcifs.config.PropertyConfiguration
 import jcifs.context.BaseContext
 import jcifs.smb.NtlmPasswordAuthenticator
 import org.bouncycastle.jce.provider.BouncyCastleProvider
+import org.json.JSONArray
 import java.security.Security
 import java.util.Properties
 
@@ -38,6 +39,19 @@ object SmbContext {
     }
 
     /**
+     * Builds the (credential-free) base context up front so the first SMB operation —
+     * e.g. creating an SACD media source on the main thread during addMediaItems —
+     * never blocks the caller with a ~17ms jcifs-ng context construction.
+     */
+    fun prewarm() {
+        try {
+            get()
+        } catch (_: Exception) {
+            // Non-fatal: the context is rebuilt lazily on first real use.
+        }
+    }
+
+    /**
      * Build a context with explicit credentials embedded in the URL.
      * Used when browsing a share that requires a username/password not in the URL.
      */
@@ -49,30 +63,33 @@ object SmbContext {
      * jcifs-ng requires the context to hold the credentials; they are ignored if only in the URL string.
      */
     fun getContextForUri(uri: String): CIFSContext {
-        try {
-            val parsedUri = java.net.URI(uri)
-            val userInfo = parsedUri.userInfo
-            if (userInfo != null && userInfo.contains(":")) {
-                val parts = userInfo.split(":", limit = 2)
-                val user = android.net.Uri.decode(parts[0])
-                val pass = android.net.Uri.decode(parts[1])
-                return getWithCredentials(user = user, pass = pass)
+        val (user, pass) = SmbUris.credentialsFor(uri, ::savedCredentials) ?: return get()
+        return getWithCredentials(user = user, pass = pass)
+    }
+
+    private fun savedCredentials(server: String, share: String): Pair<String, String>? {
+        val prefs = BitperfectApp.smbShares
+        val shares = try { JSONArray(prefs.getString("shares", "[]")) } catch (_: org.json.JSONException) { return null }
+        for (i in 0 until shares.length()) {
+            val entry = shares.optJSONObject(i) ?: continue
+            if (server.equals(entry.optString("ip").trim(), ignoreCase = true) &&
+                share.equals(entry.optString("share").trim(), ignoreCase = true)) {
+                val user = entry.optString("user")
+                return if (user.isEmpty()) null else user to PrivateCredentials.sharePassword(entry)
             }
-        } catch (e: Exception) {
-            e.printStackTrace()
         }
-        return get()
+        return null
     }
 
     private fun buildContext(): CIFSContext {
         val props = Properties().apply {
             // Protocol version range — let the server negotiate
-            setProperty("jcifs.smb.client.minVersion", "SMB202")
+            setProperty("jcifs.smb.client.minVersion", "SMB1")
             setProperty("jcifs.smb.client.maxVersion", "SMB311")
 
             // Authentication
             setProperty("jcifs.smb.client.enableSMB2", "true")
-            setProperty("jcifs.smb.client.dfs.disabled", "false")
+            setProperty("jcifs.smb.client.dfs.disabled", "true") // Disable DFS to avoid "Access is denied" on many simple shares
 
             // Timeouts (ms)
             setProperty("jcifs.smb.client.connTimeout", "15000")
@@ -86,8 +103,12 @@ object SmbContext {
             // Authentication settings for modern servers
             setProperty("jcifs.smb.client.useRawNTLM", "true")
             setProperty("jcifs.smb.lmCompatibility", "3") // Force NTLMv2
-            setProperty("jcifs.smb.client.enableSMB2", "true")
             setProperty("jcifs.smb.client.useExtendedSecurity", "true")
+
+            // Critical for listing shares on many modern servers/NAS
+            setProperty("jcifs.smb.client.ipcSigningEnforced", "false")
+            setProperty("jcifs.smb.client.signingEnforced", "false")
+            setProperty("jcifs.smb.client.signingPreferred", "false")
 
             // Buffer sizes for streaming audio
             setProperty("jcifs.smb.client.rcv_buf_size", "131072")
