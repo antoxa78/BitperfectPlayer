@@ -19,6 +19,14 @@ Enjoying the app? A small donation is greatly appreciated and helps keep the pro
   </a>
 </p>
 
+## Screenshots
+
+| Now Playing | Home |
+| --- | --- |
+| ![Now Playing](docs/screenshots/now-playing.png) | ![Home](docs/screenshots/home.png) |
+| **Color Schemes** | **Screensaver** |
+| ![Color scheme picker](docs/screenshots/themes.png) | ![Screensaver](docs/screenshots/screensaver.png) |
+
 ## Features
 
 *   **Bit-Perfect Audio**: Bypasses system mixers where possible to ensure high-resolution audio reaches your DAC as intended — no resampling, no unwanted processing.
