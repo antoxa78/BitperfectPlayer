@@ -32,6 +32,9 @@ jobs:
 
       - name: Set up the Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          api-level: '37'
+          ndk: 'latest'
 
       - name: Make the Gradle wrapper executable
         run: chmod +x ./gradlew
