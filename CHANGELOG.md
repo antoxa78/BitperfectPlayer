@@ -1,5 +1,16 @@
 # Changelog
 
+## 3.2.0-beta13 - 2026-12-18
+
+### Fixed
+
+- **FLAC (and other) internet radio stations failed with "Source error".** The network security config blocked cleartext HTTP for every host except localhost/emulator addresses, despite the manifest declaring `usesCleartextTraffic="true"` (the XML policy takes precedence). Many radio stations, including FLAC streams, are HTTP-only, so OkHttp rejected them with `CLEARTEXT communication ... not permitted by network security policy`. Cleartext is now permitted globally for arbitrary user-supplied stream URLs.
+
+### Build
+
+- `versionCode` 82, `versionName` `3.2.0-beta13`.
+- Signed release APK: `Bitperfect-Player3.2.0-beta13.release.apk`.
+
 ## 3.2.0-beta12 - 2026-12-12
 
 ### Added

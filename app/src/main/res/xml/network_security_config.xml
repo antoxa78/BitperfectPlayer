@@ -1,21 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
-    <!-- Bitperfect Player streams from local files, SMB shares, and HTTP(S) internet radio.
-         Cleartext HTTP is allowed only for user-added stream URLs; everything else
-         (local storage, app resources) uses the default secure policy. -->
-    <base-config cleartextTrafficPermitted="false">
+    <!-- Bitperfect Player streams from local files, SMB shares, and arbitrary
+         user-supplied HTTP(S) internet radio URLs. Many radio stations —
+         including FLAC streams — are HTTP-only and their hosts cannot be listed
+         in advance, so cleartext HTTP must be permitted globally. -->
+    <base-config cleartextTrafficPermitted="true">
         <trust-anchors>
             <certificates src="system" />
         </trust-anchors>
     </base-config>
-
-    <domain-config cleartextTrafficPermitted="true">
-        <!-- User-configured internet radio streams may use plain HTTP. -->
-        <domain includeSubdomains="true">localhost</domain>
-        <domain includeSubdomains="true">127.0.0.1</domain>
-        <domain includeSubdomains="true">10.0.2.2</domain>
-        <trust-anchors>
-            <certificates src="system" />
-        </trust-anchors>
-    </domain-config>
 </network-security-config>
