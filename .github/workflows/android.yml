@@ -30,12 +30,10 @@ jobs:
           java-version: '17'
           cache: gradle
 
-      - name: Install Android SDK platform 37 and build tools
-        run: |
-          yes | sdkmanager --licenses
-          sdkmanager "platform-tools"
-          sdkmanager "platforms;android-37"
-          sdkmanager "build-tools;34.0.0"
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          api-level: '37'
 
       - name: Make the Gradle wrapper executable
         run: chmod +x ./gradlew
