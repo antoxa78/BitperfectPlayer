@@ -39,12 +39,8 @@ jobs:
       - name: Run unit tests
         run: ./gradlew :app:testDebugUnitTest --stacktrace
 
-      # Non-blocking for now: the lint baseline has never been enforced in
-      # CI. Remove continue-on-error once the report is clean.
-      - name: Run Android lint
-        continue-on-error: true
-        run: ./gradlew :app:lintDebug --stacktrace
-
+      # Android lint is not run here: :app:lintDebug takes over 25 minutes on
+      # hosted runners. Run it locally instead (./gradlew :app:lintDebug).
       - name: Build the debug APK
         run: ./gradlew :app:assembleDebug --stacktrace
 
