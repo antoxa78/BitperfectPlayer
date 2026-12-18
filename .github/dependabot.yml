@@ -1,0 +1,19 @@
+version: 2
+updates:
+  - package-ecosystem: gradle
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    ignore:
+      # Media3 is pinned to 1.5.1 on purpose (see app/build.gradle.kts):
+      # the AudioSink APIs the player relies on were verified against that
+      # version. Bump it deliberately on a branch with the regression
+      # tests, not through an automated PR.
+      - dependency-name: "androidx.media3:*"
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 3
