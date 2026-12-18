@@ -9,7 +9,7 @@ material = "1.10.0"
 media3 = "1.5.1"
 leanback = "1.2.0"
 jcifsNg = "2.1.10"
-javasoundWavpack = "1.4.0"
+javasoundWavpack = "1.4.2"
 
 [libraries]
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
