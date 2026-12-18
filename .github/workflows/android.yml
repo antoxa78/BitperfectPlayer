@@ -1,6 +1,6 @@
 name: Android CI
 
-"on":
+on:
   push:
     branches: [main]
   pull_request:
@@ -30,11 +30,26 @@ jobs:
           java-version: '17'
           cache: gradle
 
-      - name: Set up the Android SDK
-        uses: android-actions/setup-android@v3
-        with:
-          api-level: '37'
-          ndk: 'latest'
+      - name: Install Android command-line tools
+        run: |
+          mkdir -p /opt/android-sdk
+          cd /opt/android-sdk
+          curl -fsSL https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -o cmdline-tools.zip
+          unzip -q cmdline-tools.zip
+          mkdir -p cmdline-tools/latest
+          mv cmdline-tools/* cmdline-tools/latest/
+          rmdir cmdline-tools
+          rm -f cmdline-tools.zip
+          echo "ANDROID_SDK_ROOT=/opt/android-sdk" >> $GITHUB_ENV
+          echo "ANDROID_HOME=/opt/android-sdk" >> $GITHUB_ENV
+          echo "/opt/android-sdk/cmdline-tools/latest/bin" >> $GITHUB_PATH
+
+      - name: Install Android SDK platforms and build tools
+        run: |
+          yes | sdkmanager --licenses
+          sdkmanager "platform-tools"
+          sdkmanager "platforms;android-37"
+          sdkmanager "build-tools;34.0.0"
 
       - name: Make the Gradle wrapper executable
         run: chmod +x ./gradlew
