@@ -31,6 +31,7 @@ Enjoying the app? A small donation is greatly appreciated and helps keep the pro
 
 *   **Bit-Perfect Audio**: Bypasses system mixers where possible to ensure high-resolution audio reaches your DAC as intended — no resampling, no unwanted processing.
 *   **SMB/Network Shares**: Stream your entire library directly from your PC, NAS, or server using SMB (jcifs-ng).
+*   **DLNA Renderer (DMR)**: Cast audio from a phone, tablet or PC (BubbleUPnP, VLC, mconnect, Windows cast, ...) to the player over your local network. Discoverable via SSDP, with AVTransport, RenderingControl and ConnectionManager support. Toggle it under Settings → **DLNA Renderer**.
 *   **Android TV Optimized**: A fully native Leanback interface designed for 1080p and 4K displays, controllable entirely by a standard TV remote.
 *   **Internal File Explorer**: Robust file browsing that works even on Android TV 14, providing access to internal storage when system pickers are missing.
 *   **Library Management**: Easily register local and network folders into a persistent "Local Music Library" on your home screen.
@@ -96,6 +97,37 @@ Download the remote from its [Releases](https://github.com/antoxa78/Bitperfect-R
 > network is shared with people or devices you do not trust, and never expose
 > the MPD port to the internet. SMB and MPD passwords are stored encrypted
 > with a key in the Android KeyStore.
+
+## DLNA Renderer
+
+Bitperfect Player includes a built-in UPnP/DLNA MediaRenderer (DMR), so it can
+act as a cast target on your local network:
+
+1. Keep the player running and DLNA enabled (Settings → **DLNA Renderer**,
+   enabled by default, HTTP port `49494`).
+2. In a DLNA controller on the same network — BubbleUPnP, VLC, mconnect,
+   Windows' "Cast to Device", etc. — open the renderer list and select
+   **Bitperfect Player (…)**.
+3. Pick music in the controller and play it on the TV. Playback, pause, stop,
+   seek and volume are controlled from the casting app; the player's queue
+   switches to the cast track.
+
+The renderer advertises itself via SSDP and serves AVTransport:1,
+RenderingControl:1 and ConnectionManager:1. It accepts `http`/`https` audio
+streams (FLAC, WAV, MP3, AAC, OGG/Opus, APE, WavPack, DSF/DFF — the same
+formats the player decodes). It is a renderer only: browsing a DLNA media
+server from the TV is not part of this feature.
+
+Desktop-side casting tools live in the separate **Bitperfect-DLNA** project
+(`Bitperfect-DLNA/`): a GTK tray app for MPRIS direct casting (original
+files/streams), a file caster with Range seeking, a fooyin bridge and a
+PulseAudio system-audio compatibility streamer. They target this renderer
+and any other DLNA MediaRenderer on the same network.
+
+> **Security note:** while enabled, any device on your LAN that can reach port
+> `49494` can start, stop and control playback on the player. Disable
+> **DLNA Renderer** in Settings if you do not want that on a shared network and
+> never expose the port to the internet.
 
 ## Development
 

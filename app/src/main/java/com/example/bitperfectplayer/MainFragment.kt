@@ -325,6 +325,7 @@ class MainFragment : BrowseSupportFragment() {
         settingsAdapter.add(createActionItem("USB DAC", getUsbDacStatus()))
         settingsAdapter.add(createActionItem("Audio Output", getAudioOutputSubtitle()))
         settingsAdapter.add(createActionItem("LAN Player Control", getLanControlSubtitle()))
+        settingsAdapter.add(createActionItem("DLNA Renderer", getDlnaSubtitle()))
         settingsAdapter.add(createActionItem("DSD Output", getDsdOutputSubtitle()))
         settingsAdapter.add(createActionItem("Debug Log", getDebugLogSubtitle()))
         settingsAdapter.add(createActionItem("USB Reset On Release", getUsbResetSubtitle()))
@@ -2702,6 +2703,174 @@ class MainFragment : BrowseSupportFragment() {
         dialog.show()
     }
 
+    // ── DLNA Renderer ───────────────────────────────────────────────────
+
+    private fun getDlnaSubtitle(): String {
+        val context = requireContext()
+        val enabled = context.getSharedPreferences(PREFS_SETTINGS, Context.MODE_PRIVATE)
+            .getBoolean(DlnaServer.KEY_ENABLED, true)
+        val port = DlnaServer.getConfiguredPort(context)
+        val running = PlaybackService.instance?.isDlnaRunning() == true
+        return when {
+            !enabled -> "Disabled"
+            running -> "Enabled :$port — discoverable on LAN"
+            PlaybackService.instance?.dlnaBindFailed() == true -> "Offline — could not bind port $port"
+            else -> "Enabled :$port — starting…"
+        }
+    }
+
+    private fun updateDlnaCard() {
+        replaceSettingsCard("DLNA Renderer", getDlnaSubtitle())
+    }
+
+    private fun showDlnaRendererDialog() {
+        val context = requireContext()
+        val prefs = context.getSharedPreferences(PREFS_SETTINGS, Context.MODE_PRIVATE)
+        var enabled = prefs.getBoolean(DlnaServer.KEY_ENABLED, true)
+        val initialPort = DlnaServer.getConfiguredPort(context)
+        val ip = getLocalIp()
+        val friendly = DlnaIdentity.friendlyName(context)
+
+        fun buildInfo(curEnabled: Boolean, curPort: Int): String = buildString {
+            val running = PlaybackService.instance?.isDlnaRunning() == true
+            append("DLNA / UPnP MediaRenderer (cast target)\n\n")
+            append("Status: ")
+            append(when {
+                !curEnabled -> "Disabled"
+                running -> "Running on port $curPort"
+                PlaybackService.instance?.dlnaBindFailed() == true -> "Offline — port unavailable"
+                else -> "Starting…"
+            })
+            append('\n')
+            append("Friendly name: $friendly\n")
+            append("Description: http://$ip:$curPort${DlnaProtocol.DEVICE_DESCRIPTION_PATH}\n\n")
+            append("Open BubbleUPnP, VLC, mconnect or Windows' cast menu and choose this renderer to play on the TV.\n")
+            append("The renderer accepts http/https audio URLs. Volume is applied digitally — keep it at 100 for bit-perfect output.")
+        }
+
+        val dialogView = android.widget.LinearLayout(context).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            setPadding(48, 32, 48, 16)
+        }
+        val infoView = android.widget.TextView(context).apply {
+            text = buildInfo(enabled, initialPort)
+            textSize = 13f
+            setLineSpacing(4f, 1f)
+        }
+        dialogView.addView(infoView)
+
+        val switchRow = android.widget.LinearLayout(context).apply {
+            orientation = android.widget.LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+            setPadding(0, 16, 0, 8)
+        }
+        val switchLabel = android.widget.TextView(context).apply {
+            text = "Enable DLNA renderer"
+            textSize = 15f
+            layoutParams = android.widget.LinearLayout.LayoutParams(0, android.widget.LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val enableSwitch = android.widget.Switch(context).apply {
+            isChecked = enabled
+            isFocusable = true
+            isFocusableInTouchMode = true
+        }
+        switchRow.addView(switchLabel)
+        switchRow.addView(enableSwitch)
+        dialogView.addView(switchRow)
+
+        val portRow = android.widget.LinearLayout(context).apply {
+            orientation = android.widget.LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+            setPadding(0, 8, 0, 8)
+        }
+        val portLabel = android.widget.TextView(context).apply {
+            text = "HTTP port:"
+            textSize = 13f
+            setPadding(0, 0, 16, 0)
+        }
+        val portInput = EditText(context).apply {
+            setText(initialPort.toString())
+            hint = DlnaServer.DEFAULT_PORT.toString()
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            isFocusable = true
+            isFocusableInTouchMode = true
+            isSingleLine = true
+            setPadding(16, 10, 16, 10)
+            layoutParams = android.widget.LinearLayout.LayoutParams(0, android.widget.LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(0xFF2A2A2A.toInt())
+                cornerRadius = 8f
+                setStroke(1, 0xFF555555.toInt())
+            }
+            setTextColor(0xFFFFFFFF.toInt())
+            setHintTextColor(0xFF888888.toInt())
+        }
+        setupTvEditText(portInput)
+        portRow.addView(portLabel)
+        portRow.addView(portInput)
+        dialogView.addView(portRow)
+
+        enableSwitch.id = android.view.View.generateViewId()
+        portInput.id = android.view.View.generateViewId()
+        enableSwitch.nextFocusDownId = portInput.id
+        portInput.nextFocusUpId = enableSwitch.id
+
+        val dialog = AlertDialog.Builder(context, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("DLNA Renderer")
+            .setIcon(R.drawable.ic_network_music)
+            .setView(dialogView)
+            .setPositiveButton("OK", null)
+            .setNegativeButton("Cancel", null)
+            .create()
+
+        dialog.setOnShowListener {
+            val okBtn = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            fun refreshInfo() {
+                val curPort = portInput.text.toString().trim().toIntOrNull() ?: initialPort
+                infoView.text = buildInfo(enabled, curPort)
+            }
+            enableSwitch.setOnCheckedChangeListener { _, checked ->
+                enabled = checked
+                refreshInfo()
+            }
+            portInput.addTextChangedListener(object : android.text.TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: android.text.Editable?) { refreshInfo() }
+            })
+            okBtn.setOnClickListener {
+                val newPort = portInput.text.toString().trim().toIntOrNull()
+                if (newPort == null || newPort !in 1024..65535) {
+                    Toast.makeText(context, "Port must be 1024-65535", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                val oldEnabled = prefs.getBoolean(DlnaServer.KEY_ENABLED, true)
+                val oldPort = DlnaServer.getConfiguredPort(context)
+                val changed = oldEnabled != enabled || oldPort != newPort
+                prefs.edit {
+                    putBoolean(DlnaServer.KEY_ENABLED, enabled)
+                    putInt(DlnaServer.KEY_PORT, newPort)
+                }
+                if (changed) {
+                    PlaybackService.instance?.updateDlnaRenderer()
+                    Toast.makeText(
+                        context,
+                        when {
+                            !enabled -> "DLNA renderer disabled"
+                            PlaybackService.instance == null -> "DLNA renderer :$newPort (starts with playback)"
+                            else -> "DLNA renderer :$newPort"
+                        },
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+                dialog.dismiss()
+                updateDlnaCard()
+                view?.postDelayed({ updateDlnaCard() }, 700)
+            }
+        }
+        dialog.show()
+    }
+
     private fun getDsdOutputSubtitle(): String {
         val context = requireContext()
         return when {
@@ -3757,6 +3926,9 @@ class MainFragment : BrowseSupportFragment() {
             }
             actionId == "action:LAN Player Control" -> {
                 showLanControlDialog()
+            }
+            actionId == "action:DLNA Renderer" -> {
+                showDlnaRendererDialog()
             }
             actionId == "action:DSD Output" -> {
                 showDsdOutputDialog()

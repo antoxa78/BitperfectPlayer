@@ -4,6 +4,9 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- Normal permission; needed to hold a WifiManager.MulticastLock so SSDP
+         (UPnP discovery on 239.255.255.250:1900) is not filtered on Wi-Fi. -->
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <!-- Normal permission; also satisfies Android 14's runtime prerequisite for
          the connectedDevice foreground-service type used by UsbRecoveryService. -->
     <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />

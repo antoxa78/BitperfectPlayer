@@ -1750,6 +1750,16 @@ class PlaybackService : MediaSessionService() {
 
     private lateinit var bitPerfectManager: BitPerfectManager
     private var mpdServer: MpdServer? = null
+    private var dlnaServer: DlnaServer? = null
+
+    // DMR (DLNA renderer) state. Only read/written on the main thread from
+    // dlnaTransport's hops; player events arrive on the main thread too.
+    private var dlnaVolume = 100
+    private var dlnaMuted = false
+    private var dlnaMetadataUri: String? = null
+    private var dlnaMetadataXml: String = ""
+    private var dlnaMetadataDurationMs = 0L
+    private var dlnaExplicitStop = false
 
     // ── LAN keep-foreground ───────────────────────────────────────────────────
     // Android TV aggressively kills idle "started" services once the app UI is
@@ -1772,6 +1782,7 @@ class PlaybackService : MediaSessionService() {
         }
         val prefs = getSharedPreferences(PREFS_APP, MODE_PRIVATE)
         val mpdEnabled = prefs.getBoolean("mpd_enabled", true)
+        val dlnaEnabled = prefs.getBoolean(DlnaServer.KEY_ENABLED, true)
         val player = mediaSession?.player
         val media3OwnsFg = player != null && player.playWhenReady &&
             (player.playbackState == Player.STATE_READY || player.playbackState == Player.STATE_BUFFERING)
@@ -1785,7 +1796,7 @@ class PlaybackService : MediaSessionService() {
         // ourselves, even while Media3 thinks it is playing.
         val dacHeld = usbDevfsDriverEnabled() &&
             (usbDacClaimedByDriver() || usbDacHandBackInFlight())
-        val lanKeep = mpdEnabled && !media3OwnsFg
+        val lanKeep = (mpdEnabled || dlnaEnabled) && !media3OwnsFg
         val keepFg = lanKeep || dacHeld
 
         try {
@@ -1802,13 +1813,21 @@ class PlaybackService : MediaSessionService() {
                 // alongside our keep-foreground one.
                 try { mgr.cancel(MEDIA3_NOTIF_ID) } catch (_: Exception) {}
                 val port = prefs.getInt("mpd_port", 6600).coerceIn(1024, 65535)
+                val dlnaPort = dlnaServer?.getPort() ?: 0
+                val mpdRunning = isMpdRunning()
+                val dlnaRunning = dlnaPort > 0
                 val n = NotificationCompat.Builder(this, CHANNEL_LAN_CONTROL)
                     .setSmallIcon(R.drawable.ic_lan_control)
-                    .setContentTitle(if (lanKeep && isMpdRunning()) "LAN control active" else "Bitperfect Player")
+                    .setContentTitle(
+                        if (lanKeep && (mpdRunning || dlnaRunning)) "LAN control active"
+                        else "Bitperfect Player"
+                    )
                     .setContentText(when {
-                        lanKeep && isMpdRunning() -> "MPD :$port — control from phone app"
+                        lanKeep && mpdRunning && dlnaRunning -> "MPD :$port · DLNA renderer :$dlnaPort"
+                        lanKeep && mpdRunning -> "MPD :$port — control from phone app"
+                        lanKeep && dlnaRunning -> "DLNA renderer :$dlnaPort — cast from phone"
                         dacHeld -> "USB DAC active"
-                        else -> "MPD listener offline"
+                        else -> "LAN listener starting"
                     })
                     .setOngoing(true)
                     .setShowWhen(false)
@@ -2465,6 +2484,10 @@ class PlaybackService : MediaSessionService() {
 
         return player.also {
             it.addListener(playerListener)
+            // Preserve any DMR volume/mute while rebuilding the player (output
+            // mode switch, error recovery). At the default 100 / unmuted this
+            // is 1.0f, leaving the bit-perfect path untouched.
+            it.volume = dlnaEffectiveVolume()
             if (usbDevfsDriverEnabled()) {
                 // Attach the usbdevfs driver to the player. It registers its own
                 // Player.Listener for track-path extraction + native engine lifecycle.
@@ -2634,8 +2657,10 @@ class PlaybackService : MediaSessionService() {
                 }
             }
             // Media3 promotes/demotes its own media notification as playback
-            // starts/stops — keep our LAN keep-foreground in sync.
+            // starts/stops — keep our LAN keep-foreground in sync. DLNA control
+            // points also track state through GENA LastChange events.
             updateLanForeground()
+            dlnaServer?.notifyTransportChanged()
         }
 
         override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) {
@@ -3068,6 +3093,8 @@ class PlaybackService : MediaSessionService() {
         // Runs on its own threads and drives playback only via MediaController
         // — never touches the bit-perfect audio chain.
         updateMpdServer()
+        // UPnP/DLNA MediaRenderer (casting target) for phones/PCs on the LAN.
+        updateDlnaRenderer()
 
         // Keep-alive watchdog: re-assert foreground state if the system drops it.
         mainHandler.post(lanFgWatchdog)
@@ -3124,6 +3151,297 @@ class PlaybackService : MediaSessionService() {
         }
     }
 
+    // ── DLNA renderer ────────────────────────────────────────────────────────
+
+    fun isDlnaRunning(): Boolean = (dlnaServer?.getPort() ?: 0) != 0
+    fun dlnaBindFailed(): Boolean = dlnaServer?.bindFailed == true
+    fun getDlnaPort(): Int = dlnaServer?.getPort() ?: 0
+    fun getDlnaSubscriberCount(): Int = dlnaServer?.getSubscriptionCount() ?: 0
+
+    fun updateDlnaRenderer(forceRestart: Boolean = false) {
+        val prefs = getSharedPreferences(PREFS_APP, MODE_PRIVATE)
+        val enabled = prefs.getBoolean(DlnaServer.KEY_ENABLED, true)
+        val port = DlnaServer.getConfiguredPort(this)
+        try {
+            if (enabled) {
+                // Keep the service in the started state like MPD does, so the
+                // renderer survives activity unbind while LAN control is enabled.
+                try { startService(Intent(this, PlaybackService::class.java)) } catch (_: Exception) {}
+                val currentPort = dlnaServer?.requestedPort
+                if (dlnaServer == null) {
+                    dlnaServer = DlnaServer(this, dlnaTransport).also { it.start() }
+                    Log.i(TAG, "DLNA renderer started on $port (LAN control enabled)")
+                } else if (forceRestart || currentPort != port) {
+                    dlnaServer?.stop()
+                    dlnaServer = DlnaServer(this, dlnaTransport).also { it.start() }
+                    Log.i(TAG, "DLNA renderer restarted on $port (port changed)")
+                }
+            } else {
+                dlnaServer?.stop()
+                dlnaServer = null
+                Log.i(TAG, "DLNA renderer stopped (disabled)")
+            }
+            updateLanForeground()
+            // The HTTP thread binds asynchronously; refresh the keep-foreground
+            // notification text once the port is actually listening.
+            mainHandler.postDelayed({ updateLanForeground() }, 600)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to update DLNA renderer", e)
+        }
+    }
+
+    private fun dlnaEffectiveVolume(): Float =
+        if (dlnaMuted) 0f else (dlnaVolume.coerceIn(0, 100) / 100f)
+
+    private fun applyDlnaVolume() {
+        try { mediaSession?.player?.volume = dlnaEffectiveVolume() } catch (_: Exception) {}
+    }
+
+    /**
+     * Runs [block] on the main thread (DlnaServer calls from HTTP/event
+     * threads) with a bounded wait, mirroring MpdServer's controller hop.
+     */
+    private fun <T> dlnaOnMain(block: () -> T): T {
+        if (Looper.myLooper() == Looper.getMainLooper()) return block()
+        val latch = CountDownLatch(1)
+        val result = AtomicReference<T>()
+        val error = AtomicReference<Throwable>()
+        val posted = mainHandler.post {
+            try {
+                result.set(block())
+            } catch (t: Throwable) {
+                error.set(t)
+            } finally {
+                latch.countDown()
+            }
+        }
+        if (!posted) throw DlnaProtocol.fault(501, "player unavailable")
+        try {
+            if (!latch.await(3000L, TimeUnit.MILLISECONDS)) throw DlnaProtocol.fault(501, "player busy")
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw DlnaProtocol.fault(501, "interrupted")
+        }
+        error.get()?.let { t ->
+            if (t is DlnaProtocol.DlnaFault) throw t
+            Log.w(TAG, "DLNA player action failed: ${t.javaClass.simpleName}: ${t.message}")
+            throw DlnaProtocol.fault(501, t.javaClass.simpleName)
+        }
+        @Suppress("UNCHECKED_CAST")
+        return result.get() as T
+    }
+
+    private fun currentPlayMode(p: Player): String =
+        if (p.shuffleModeEnabled) "SHUFFLE"
+        else when (p.repeatMode) {
+            Player.REPEAT_MODE_ONE -> "REPEAT_ONE"
+            Player.REPEAT_MODE_ALL -> "REPEAT_ALL"
+            else -> "NORMAL"
+        }
+
+    /** Main thread only. Builds the snapshot answering Get* actions and GENA events. */
+    private fun buildDlnaSnapshot(): DlnaSnapshot {
+        val p = mediaSession?.player
+        val item = p?.currentMediaItem
+        if (p == null || item == null) {
+            return DlnaSnapshot(
+                hasMedia = false,
+                transportState = "NO_MEDIA_PRESENT",
+                volume = dlnaVolume,
+                muted = dlnaMuted,
+                playMode = if (p != null) currentPlayMode(p) else "NORMAL",
+                actions = ""
+            )
+        }
+        val state = when (p.playbackState) {
+            Player.STATE_BUFFERING -> "TRANSITIONING"
+            Player.STATE_READY -> when {
+                p.isPlaying -> "PLAYING"
+                p.playWhenReady -> "TRANSITIONING"
+                else -> "PAUSED_PLAYBACK"
+            }
+            Player.STATE_ENDED -> "STOPPED"
+            // ExoPlayer sits in IDLE with the queue and position intact when the
+            // USB hand-back released the AudioTrack on pause (MPD treats the
+            // same condition as pause); an explicit stop/URI change is STOPPED.
+            Player.STATE_IDLE -> if (!dlnaExplicitStop && !p.playWhenReady) "PAUSED_PLAYBACK" else "STOPPED"
+            else -> "STOPPED"
+        }
+        val uri = item.mediaId
+        val mm = item.mediaMetadata
+        val metadataXml = if (uri == dlnaMetadataUri && dlnaMetadataXml.isNotBlank()) {
+            dlnaMetadataXml
+        } else {
+            val title = mm.title?.toString().orEmpty()
+            val artist = mm.artist?.toString().orEmpty()
+            val album = mm.albumTitle?.toString().orEmpty()
+            val art = mm.artworkUri?.toString().orEmpty()
+            val mime = PlaylistParser.mimeTypeFor(uri).orEmpty()
+            DlnaProtocol.buildDidlLite(uri, title, artist, album, art, 0L, mime)
+        }
+        val durationMs = when {
+            p.duration != C.TIME_UNSET && p.duration > 0 -> p.duration
+            uri == dlnaMetadataUri && dlnaMetadataDurationMs > 0 -> dlnaMetadataDurationMs
+            else -> 0L
+        }
+        val actions = when (state) {
+            "PLAYING", "TRANSITIONING" -> "Pause,Stop,Seek"
+            "PAUSED_PLAYBACK", "STOPPED" -> "Play,Stop,Seek"
+            else -> ""
+        }
+        return DlnaSnapshot(
+            hasMedia = true,
+            transportState = state,
+            uri = uri,
+            metadataXml = metadataXml,
+            durationMs = durationMs,
+            positionMs = p.currentPosition.coerceAtLeast(0L),
+            volume = dlnaVolume,
+            muted = dlnaMuted,
+            playMode = currentPlayMode(p),
+            actions = actions
+        )
+    }
+
+    private val dlnaTransport = object : DlnaTransport {
+        override fun snapshot(): DlnaSnapshot = dlnaOnMain { buildDlnaSnapshot() }
+
+        override fun setUri(uri: String, metadataXml: String, metadata: DlnaTrackMetadata) = dlnaOnMain {
+            val p = mediaSession?.player ?: throw DlnaProtocol.fault(501, "player not ready")
+            // Pause first: replacing the queue while playWhenReady=true would
+            // auto-start the cast before the control point sends Play.
+            if (p.playWhenReady) p.pause()
+            val displayTitle = metadata.title.ifBlank { DlnaProtocol.displayTitleFromUri(uri) }
+            val metadataBuilder = MediaMetadata.Builder().setTitle(displayTitle)
+            if (metadata.artist.isNotBlank()) metadataBuilder.setArtist(metadata.artist)
+            if (metadata.album.isNotBlank()) metadataBuilder.setAlbumTitle(metadata.album)
+            if (DlnaProtocol.isHttpUrl(metadata.albumArtUri)) {
+                metadataBuilder.setArtworkUri(Uri.parse(metadata.albumArtUri))
+            }
+            val item = MediaItem.Builder()
+                .setMediaId(uri)
+                .setUri(Uri.parse(uri))
+                .setMediaMetadata(metadataBuilder.build())
+                .build()
+            p.setMediaItem(item)
+            dlnaMetadataUri = uri
+            dlnaMetadataXml = metadataXml.ifBlank {
+                DlnaProtocol.buildDidlLite(
+                    uri = uri,
+                    title = displayTitle,
+                    artist = metadata.artist,
+                    album = metadata.album,
+                    albumArtUri = metadata.albumArtUri,
+                    durationMs = metadata.durationMs,
+                    mimeType = metadata.mimeType
+                )
+            }
+            dlnaMetadataDurationMs = metadata.durationMs.coerceAtLeast(0L)
+            dlnaExplicitStop = true
+            Unit
+        }
+
+        override fun setNextUri(uri: String, metadataXml: String, metadata: DlnaTrackMetadata) = dlnaOnMain {
+            // Streaming bridges (pa-dlna) reuse one live HTTP stream for every
+            // track and only push the new title/artist here. Update the current
+            // item's metadata in place so the TV display follows track changes
+            // without interrupting the stream. A genuinely different URI is not
+            // queueable on this single-item renderer, so it is ignored.
+            val p = mediaSession?.player ?: return@dlnaOnMain Unit
+            val current = p.currentMediaItem ?: return@dlnaOnMain Unit
+            if (current.mediaId != uri) return@dlnaOnMain Unit
+            val displayTitle = metadata.title.ifBlank { DlnaProtocol.displayTitleFromUri(uri) }
+            val metadataBuilder = current.mediaMetadata.buildUpon()
+                .setTitle(displayTitle)
+                .setArtist(metadata.artist.takeIf { it.isNotBlank() })
+                .setAlbumTitle(metadata.album.takeIf { it.isNotBlank() })
+                .setArtworkUri(metadata.albumArtUri.takeIf { DlnaProtocol.isHttpUrl(it) }?.let(Uri::parse))
+            val updated = current.buildUpon().setMediaMetadata(metadataBuilder.build()).build()
+            p.replaceMediaItem(p.currentMediaItemIndex, updated)
+            dlnaMetadataUri = uri
+            dlnaMetadataXml = metadataXml.ifBlank {
+                DlnaProtocol.buildDidlLite(
+                    uri = uri,
+                    title = displayTitle,
+                    artist = metadata.artist,
+                    album = metadata.album,
+                    albumArtUri = metadata.albumArtUri,
+                    durationMs = metadata.durationMs,
+                    mimeType = metadata.mimeType
+                )
+            }
+            dlnaMetadataDurationMs = metadata.durationMs.coerceAtLeast(0L)
+            Unit
+        }
+
+        override fun play() = dlnaOnMain {
+            val p = mediaSession?.player ?: throw DlnaProtocol.fault(501, "player not ready")
+            if (p.mediaItemCount == 0) throw DlnaProtocol.fault(701, "No media loaded")
+            dlnaExplicitStop = false
+            if (p.playbackState == Player.STATE_ENDED) p.seekTo(0)
+            if (p.playbackState == Player.STATE_IDLE) p.prepare()
+            p.play()
+            Unit
+        }
+
+        override fun pause() = dlnaOnMain {
+            val p = mediaSession?.player ?: throw DlnaProtocol.fault(501, "player not ready")
+            if (p.mediaItemCount == 0) throw DlnaProtocol.fault(701, "No media loaded")
+            dlnaExplicitStop = false
+            p.pause()
+            Unit
+        }
+
+        override fun stop() = dlnaOnMain {
+            val p = mediaSession?.player ?: throw DlnaProtocol.fault(501, "player not ready")
+            dlnaExplicitStop = true
+            try { p.stop() } catch (_: Exception) {}
+            Unit
+        }
+
+        override fun seekTo(positionMs: Long) = dlnaOnMain {
+            val p = mediaSession?.player ?: throw DlnaProtocol.fault(501, "player not ready")
+            if (p.mediaItemCount == 0) throw DlnaProtocol.fault(701, "No media loaded")
+            p.seekTo(positionMs.coerceAtLeast(0L))
+            Unit
+        }
+
+        override fun setVolume(volume: Int) = dlnaOnMain {
+            dlnaVolume = volume.coerceIn(0, 100)
+            applyDlnaVolume()
+            Unit
+        }
+
+        override fun setMute(muted: Boolean) = dlnaOnMain {
+            dlnaMuted = muted
+            applyDlnaVolume()
+            Unit
+        }
+
+        override fun setPlayMode(mode: String) = dlnaOnMain {
+            val p = mediaSession?.player ?: throw DlnaProtocol.fault(501, "player not ready")
+            when (mode) {
+                "NORMAL" -> {
+                    p.repeatMode = Player.REPEAT_MODE_OFF
+                    p.shuffleModeEnabled = false
+                }
+                "REPEAT_ONE" -> {
+                    p.repeatMode = Player.REPEAT_MODE_ONE
+                    p.shuffleModeEnabled = false
+                }
+                "REPEAT_ALL" -> {
+                    p.repeatMode = Player.REPEAT_MODE_ALL
+                    p.shuffleModeEnabled = false
+                }
+                "SHUFFLE" -> {
+                    if (p.repeatMode != Player.REPEAT_MODE_OFF) p.repeatMode = Player.REPEAT_MODE_OFF
+                    p.shuffleModeEnabled = true
+                }
+            }
+            Unit
+        }
+    }
+
     override fun onTaskRemoved(rootIntent: Intent?) {
         // The task went away: if we are not producing audio, hand the DAC back to the
         // system immediately rather than waiting out the idle debounce. While this app
@@ -3171,6 +3489,8 @@ class PlaybackService : MediaSessionService() {
         resetIcyInfo(null)
         try { mpdServer?.stop() } catch (_: Exception) {}
         mpdServer = null
+        try { dlnaServer?.stop() } catch (_: Exception) {}
+        dlnaServer = null
         mainHandler.removeCallbacksAndMessages(null)
         try { unregisterReceiver(usbReceiver) } catch (_: Exception) {}
         try { unregisterReceiver(screenReceiver) } catch (_: Exception) {}
