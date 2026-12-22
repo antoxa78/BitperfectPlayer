@@ -1,5 +1,18 @@
 # Changelog
 
+## 3.2.0-beta14 - 2026-12-22
+
+### Added
+
+- **DLNA Renderer (UPnP MediaRenderer).** The player can now be used as a cast target from phones, tablets and PCs on the local network (BubbleUPnP, VLC, mconnect, Windows "Cast to Device", fooyin bridges and pa-dlna). It advertises itself over SSDP on `239.255.255.250:1900` with a `WifiManager.MulticastLock` so discovery works over Wi-Fi, serves the device description and SCPDs over HTTP (default port `49494`), and implements AVTransport:1 (SetAVTransportURI, SetNextAVTransportURI, Play, Pause, Stop, Seek, transport info/actions and GENA `LastChange` events), RenderingControl:1 (volume/mute) and ConnectionManager:1. Casts accept `http`/`https` streams in the same formats the player decodes; volume is applied digitally so 100% keeps the bit-perfect path untouched.
+- **Settings → DLNA Renderer** with a status card (running/offline/disabled), an enable switch and a configurable port. Enabled by default; disabling stops the HTTP/SSDP servers and releases the foreground keep-alive. While enabled, the service stays alive in the LAN-control notification alongside MPD, with the port shown in the notification text.
+- Unit tests for the DLNA protocol layer (SOAP/XML parsing, DIDL-Lite, SCPD, SSDP messages, GENA properties/Latency, durations, escaping) and the renderer state machine.
+
+### Build
+
+- `versionCode` 83, `versionName` `3.2.0-beta14`.
+- Signed release APK: `Bitperfect-Player3.2.0-beta14.release.apk`.
+
 ## 3.2.0-beta13 - 2026-12-18
 
 ### Fixed
