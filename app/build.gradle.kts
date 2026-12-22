@@ -20,7 +20,7 @@ fun prop(name: String): String? = localProperties.getProperty(name)
 android {
     namespace = "com.example.bitperfectplayer"
     compileSdk {
-        version = release(36) {
+        version = release(37) {
             minorApiLevel = 1
         }
     }
