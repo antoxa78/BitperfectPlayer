@@ -1,5 +1,17 @@
 # Changelog
 
+## 3.2.0-beta16 - 2026-12-23
+
+### Fixed
+
+- **`.m3u8` playlists could not be loaded from ymuse.** ymuse strips only `.m3u` from a library playlist filename before sending `load`, so selecting a `.m3u8` file sent `load "Name.m3u8"`. The embedded MPD server indexed playlists only by their extension-less name and answered `ACK 50 No such playlist`. Stored-playlist lookup now accepts both the listed base name and the actual filename with extension (`.m3u8`, `.m3u`, `.pls`, `.cue`), case-insensitively and with an optional directory prefix.
+
+### Build
+
+- `versionCode` 85, `versionName` `3.2.0-beta16`.
+- Signed release APK: `Bitperfect-Player3.2.0-beta16.release.apk`.
+- Regression tests for MPD playlist-name resolution; 86 unit tests pass.
+
 ## 3.2.0-beta15 - 2026-12-23
 
 ### Added
