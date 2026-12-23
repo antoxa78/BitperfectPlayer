@@ -92,6 +92,27 @@ class MpdServer(private val context: Context) {
             "command_list_begin", "command_list_ok_begin", "command_list_end"
         )
         val SUPPORTED_TAGS = listOf("Artist", "AlbumArtist", "Album", "Title", "Track", "Genre")
+
+        /**
+         * Resolves a client-supplied stored-playlist name against [playlists], which
+         * is keyed by name without extension (as reported by `listplaylists`).
+         *
+         * Clients may also address the real playlist file by filename: ymuse strips
+         * only `.m3u` when queueing a library playlist, so selecting a `.m3u8` (or
+         * `.pls`/`.cue`) sends `load "Mix.m3u8"`. Accept both the listed base name
+         * and the actual filename, case-insensitively.
+         */
+        internal fun resolveStoredPlaylist(name: String, playlists: Map<String, File>): File? {
+            val trimmed = name.trim()
+            if (trimmed.isBlank()) return null
+            val base = trimmed.substringAfterLast('/').substringAfterLast('\\')
+            playlists[trimmed]?.let { return it }
+            playlists[base]?.let { return it }
+            playlists.entries.firstOrNull {
+                it.key.equals(trimmed, ignoreCase = true) || it.key.equals(base, ignoreCase = true)
+            }?.let { return it.value }
+            return playlists.values.firstOrNull { it.name.equals(base, ignoreCase = true) }
+        }
     }
 
     class MpdAck(val code: Int, msg: String) : Exception(msg)
@@ -1754,14 +1775,14 @@ class MpdServer(private val context: Context) {
     private fun invalidatePlaylistCache() = synchronized(playlistCacheLock) { playlistCache = null }
 
     private fun findPlaylist(name: String): File? {
-        if (name.isBlank()) return null
+        val trimmed = name.trim()
+        if (trimmed.isBlank()) return null
         // Only treat real playlist files as playlists — matching by exists()/isFile
         // alone would hijack "add <dir>" or "add <song.mp3>" into an empty playlist
         // parse (BUG). Absolute paths must also stay inside the browsable roots:
         // otherwise `load /data/local/tmp/evil.m3u` could pull in arbitrary files.
-        File(name).takeIf { it.isFile && isPlaylistFile(it.name) && isUnderStorageRoots(it) }?.let { return it }
-        cachedPlaylists()[name]?.let { return it }
-        return cachedPlaylists().entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value
+        File(trimmed).takeIf { it.isFile && isPlaylistFile(it.name) && isUnderStorageRoots(it) }?.let { return it }
+        return MpdServer.resolveStoredPlaylist(trimmed, cachedPlaylists())
     }
 
     private fun isPlaylistFile(name: String): Boolean {
