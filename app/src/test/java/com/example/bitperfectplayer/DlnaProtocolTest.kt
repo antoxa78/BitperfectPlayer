@@ -238,7 +238,9 @@ class DlnaProtocolTest {
             volume = 42,
             muted = true,
             playMode = "REPEAT_ALL",
-            actions = "Pause,Stop,Seek"
+            actions = "Pause,Stop,Seek",
+            nextUri = "http://host/next.flac",
+            nextMetadataXml = "<DIDL-Lite><item/></DIDL-Lite>"
         )
         val avt = DlnaProtocol.avTransportLastChange(snapshot)
         assertNotNull(DlnaProtocol.parseXmlDocument(avt))
@@ -246,6 +248,8 @@ class DlnaProtocolTest {
         assertTrue(avt.contains("""<AVTransportURI val="http://host/a&amp;b.flac"/>"""))
         assertTrue(avt.contains("""<CurrentMediaDuration val="00:01:05"/>"""))
         assertTrue(avt.contains("""<CurrentPlayMode val="REPEAT_ALL"/>"""))
+        assertTrue(avt.contains("""<NumberOfTracks val="2"/>"""))
+        assertTrue(avt.contains("""<NextAVTransportURI val="http://host/next.flac"/>"""))
 
         val rcs = DlnaProtocol.renderingControlLastChange(snapshot)
         assertNotNull(DlnaProtocol.parseXmlDocument(rcs))

@@ -1759,6 +1759,13 @@ class PlaybackService : MediaSessionService() {
     private var dlnaMetadataUri: String? = null
     private var dlnaMetadataXml: String = ""
     private var dlnaMetadataDurationMs = 0L
+    // Gapless next track queued by SetNextAVTransportURI as the MediaItem
+    // immediately after the current one. dlnaNextUri is only trusted while
+    // that item really sits at currentMediaItemIndex + 1 (see
+    // queuedDlnaNextIndex); the user can reorder/remove queue items locally.
+    private var dlnaNextUri: String? = null
+    private var dlnaNextMetadataXml: String = ""
+    private var dlnaNextDurationMs = 0L
     private var dlnaExplicitStop = false
 
     // ── LAN keep-foreground ───────────────────────────────────────────────────
@@ -2706,6 +2713,17 @@ class PlaybackService : MediaSessionService() {
             queueChanged = true
             reconnectGeneration++
             retryCount = 0
+            // Gapless boundary: the queued DLNA next track just became the
+            // current one, so its stored metadata becomes the current slot
+            // and the next slot frees up for the following SetNext call.
+            if (mediaItem != null && mediaItem.mediaId == dlnaNextUri) {
+                dlnaMetadataUri = dlnaNextUri
+                dlnaMetadataXml = dlnaNextMetadataXml
+                dlnaMetadataDurationMs = dlnaNextDurationMs
+                dlnaNextUri = null
+                dlnaNextMetadataXml = ""
+                dlnaNextDurationMs = 0L
+            }
             saveLastPlayed(mediaItem)
             resetIcyInfo(mediaItem?.mediaId)
             if (mediaItem == null) bitPerfectManager.clear()
@@ -3239,6 +3257,82 @@ class PlaybackService : MediaSessionService() {
             else -> "NORMAL"
         }
 
+    /** Builds the MediaItem for a DLNA current/next URI. Main thread only. */
+    private fun buildDlnaMediaItem(uri: String, metadata: DlnaTrackMetadata): MediaItem {
+        val displayTitle = metadata.title.ifBlank { DlnaProtocol.displayTitleFromUri(uri) }
+        val metadataBuilder = MediaMetadata.Builder().setTitle(displayTitle)
+        if (metadata.artist.isNotBlank()) metadataBuilder.setArtist(metadata.artist)
+        if (metadata.album.isNotBlank()) metadataBuilder.setAlbumTitle(metadata.album)
+        if (DlnaProtocol.isHttpUrl(metadata.albumArtUri)) {
+            metadataBuilder.setArtworkUri(Uri.parse(metadata.albumArtUri))
+        }
+        return MediaItem.Builder()
+            .setMediaId(uri)
+            .setUri(Uri.parse(uri))
+            .setMediaMetadata(metadataBuilder.build())
+            .build()
+    }
+
+    /** DIDL-Lite to report for a DLNA URI, synthesised when the control point sent none. */
+    private fun dlnaMetadataXmlFor(
+        uri: String,
+        metadataXml: String,
+        metadata: DlnaTrackMetadata
+    ): String = metadataXml.ifBlank {
+        DlnaProtocol.buildDidlLite(
+            uri = uri,
+            title = metadata.title.ifBlank { DlnaProtocol.displayTitleFromUri(uri) },
+            artist = metadata.artist,
+            album = metadata.album,
+            albumArtUri = metadata.albumArtUri,
+            durationMs = metadata.durationMs,
+            mimeType = metadata.mimeType
+        )
+    }
+
+    /**
+     * Index of the DLNA-queued gapless next item, or null when there is none.
+     * Only the item immediately after the current one counts: that is where
+     * setNextUri puts it, and anything else in the shared queue belongs to
+     * local/MPD playback and must not be replaced or removed by DLNA calls.
+     */
+    private fun queuedDlnaNextIndex(p: Player): Int? {
+        val nextUri = dlnaNextUri ?: return null
+        val index = p.currentMediaItemIndex + 1
+        if (index >= p.mediaItemCount) return null
+        return if (p.getMediaItemAt(index).mediaId == nextUri) index else null
+    }
+
+    /** Drops the queued gapless next track (queue item and stored metadata). */
+    private fun clearDlnaNext(p: Player?) {
+        if (p != null) {
+            // If the "next" track already became current, keep its metadata
+            // as the current slot instead of discarding it with the slot.
+            promoteDlnaNextIfCurrent(p)
+            queuedDlnaNextIndex(p)?.let { p.removeMediaItem(it) }
+        }
+        dlnaNextUri = null
+        dlnaNextMetadataXml = ""
+        dlnaNextDurationMs = 0L
+    }
+
+    /**
+     * If the queued next track already became current but the transition
+     * listener has not promoted it yet (callback ordering), promote it here
+     * so a following SetNext does not mistake it for a still-queued item.
+     */
+    private fun promoteDlnaNextIfCurrent(p: Player) {
+        val current = p.currentMediaItem ?: return
+        if (current.mediaId != dlnaNextUri) return
+        if (queuedDlnaNextIndex(p) != null) return
+        dlnaMetadataUri = dlnaNextUri
+        dlnaMetadataXml = dlnaNextMetadataXml
+        dlnaMetadataDurationMs = dlnaNextDurationMs
+        dlnaNextUri = null
+        dlnaNextMetadataXml = ""
+        dlnaNextDurationMs = 0L
+    }
+
     /** Main thread only. Builds the snapshot answering Get* actions and GENA events. */
     private fun buildDlnaSnapshot(): DlnaSnapshot {
         val p = mediaSession?.player
@@ -3269,19 +3363,28 @@ class PlaybackService : MediaSessionService() {
         }
         val uri = item.mediaId
         val mm = item.mediaMetadata
-        val metadataXml = if (uri == dlnaMetadataUri && dlnaMetadataXml.isNotBlank()) {
-            dlnaMetadataXml
-        } else {
-            val title = mm.title?.toString().orEmpty()
-            val artist = mm.artist?.toString().orEmpty()
-            val album = mm.albumTitle?.toString().orEmpty()
-            val art = mm.artworkUri?.toString().orEmpty()
-            val mime = PlaylistParser.mimeTypeFor(uri).orEmpty()
-            DlnaProtocol.buildDidlLite(uri, title, artist, album, art, 0L, mime)
+        // The queued next track is only reported while it really sits right
+        // after the current item; a stale slot (local queue edits, or the
+        // next track already became current) reports no next track.
+        val queuedNext = queuedDlnaNextIndex(p) != null
+        val metadataXml = when {
+            uri == dlnaMetadataUri && dlnaMetadataXml.isNotBlank() -> dlnaMetadataXml
+            // Gapless boundary crossed but promotion has not run yet: the
+            // next slot still holds this track's metadata.
+            uri == dlnaNextUri && dlnaNextMetadataXml.isNotBlank() -> dlnaNextMetadataXml
+            else -> {
+                val title = mm.title?.toString().orEmpty()
+                val artist = mm.artist?.toString().orEmpty()
+                val album = mm.albumTitle?.toString().orEmpty()
+                val art = mm.artworkUri?.toString().orEmpty()
+                val mime = PlaylistParser.mimeTypeFor(uri).orEmpty()
+                DlnaProtocol.buildDidlLite(uri, title, artist, album, art, 0L, mime)
+            }
         }
         val durationMs = when {
             p.duration != C.TIME_UNSET && p.duration > 0 -> p.duration
             uri == dlnaMetadataUri && dlnaMetadataDurationMs > 0 -> dlnaMetadataDurationMs
+            uri == dlnaNextUri && dlnaNextDurationMs > 0 -> dlnaNextDurationMs
             else -> 0L
         }
         val actions = when (state) {
@@ -3299,7 +3402,9 @@ class PlaybackService : MediaSessionService() {
             volume = dlnaVolume,
             muted = dlnaMuted,
             playMode = currentPlayMode(p),
-            actions = actions
+            actions = actions,
+            nextUri = if (queuedNext) dlnaNextUri.orEmpty() else "",
+            nextMetadataXml = if (queuedNext) dlnaNextMetadataXml else ""
         )
     }
 
@@ -3311,66 +3416,79 @@ class PlaybackService : MediaSessionService() {
             // Pause first: replacing the queue while playWhenReady=true would
             // auto-start the cast before the control point sends Play.
             if (p.playWhenReady) p.pause()
-            val displayTitle = metadata.title.ifBlank { DlnaProtocol.displayTitleFromUri(uri) }
-            val metadataBuilder = MediaMetadata.Builder().setTitle(displayTitle)
-            if (metadata.artist.isNotBlank()) metadataBuilder.setArtist(metadata.artist)
-            if (metadata.album.isNotBlank()) metadataBuilder.setAlbumTitle(metadata.album)
-            if (DlnaProtocol.isHttpUrl(metadata.albumArtUri)) {
-                metadataBuilder.setArtworkUri(Uri.parse(metadata.albumArtUri))
-            }
-            val item = MediaItem.Builder()
-                .setMediaId(uri)
-                .setUri(Uri.parse(uri))
-                .setMediaMetadata(metadataBuilder.build())
-                .build()
-            p.setMediaItem(item)
+            // A new current URI invalidates any previously queued gapless
+            // next track; setMediaItem replaces the whole queue anyway, so
+            // only the stored next slot needs clearing here.
+            dlnaNextUri = null
+            dlnaNextMetadataXml = ""
+            dlnaNextDurationMs = 0L
+            p.setMediaItem(buildDlnaMediaItem(uri, metadata))
             dlnaMetadataUri = uri
-            dlnaMetadataXml = metadataXml.ifBlank {
-                DlnaProtocol.buildDidlLite(
-                    uri = uri,
-                    title = displayTitle,
-                    artist = metadata.artist,
-                    album = metadata.album,
-                    albumArtUri = metadata.albumArtUri,
-                    durationMs = metadata.durationMs,
-                    mimeType = metadata.mimeType
-                )
-            }
+            dlnaMetadataXml = dlnaMetadataXmlFor(uri, metadataXml, metadata)
             dlnaMetadataDurationMs = metadata.durationMs.coerceAtLeast(0L)
             dlnaExplicitStop = true
             Unit
         }
 
         override fun setNextUri(uri: String, metadataXml: String, metadata: DlnaTrackMetadata) = dlnaOnMain {
-            // Streaming bridges (pa-dlna) reuse one live HTTP stream for every
-            // track and only push the new title/artist here. Update the current
-            // item's metadata in place so the TV display follows track changes
-            // without interrupting the stream. A genuinely different URI is not
-            // queueable on this single-item renderer, so it is ignored.
             val p = mediaSession?.player ?: return@dlnaOnMain Unit
             val current = p.currentMediaItem ?: return@dlnaOnMain Unit
-            if (current.mediaId != uri) return@dlnaOnMain Unit
-            val displayTitle = metadata.title.ifBlank { DlnaProtocol.displayTitleFromUri(uri) }
-            val metadataBuilder = current.mediaMetadata.buildUpon()
-                .setTitle(displayTitle)
-                .setArtist(metadata.artist.takeIf { it.isNotBlank() })
-                .setAlbumTitle(metadata.album.takeIf { it.isNotBlank() })
-                .setArtworkUri(metadata.albumArtUri.takeIf { DlnaProtocol.isHttpUrl(it) }?.let(Uri::parse))
-            val updated = current.buildUpon().setMediaMetadata(metadataBuilder.build()).build()
-            p.replaceMediaItem(p.currentMediaItemIndex, updated)
-            dlnaMetadataUri = uri
-            dlnaMetadataXml = metadataXml.ifBlank {
-                DlnaProtocol.buildDidlLite(
-                    uri = uri,
-                    title = displayTitle,
-                    artist = metadata.artist,
-                    album = metadata.album,
-                    albumArtUri = metadata.albumArtUri,
-                    durationMs = metadata.durationMs,
-                    mimeType = metadata.mimeType
-                )
+            promoteDlnaNextIfCurrent(p)
+            if (current.mediaId == uri) {
+                // Streaming bridges (pa-dlna) reuse one live HTTP stream for
+                // every track and only push the new title/artist here. Update
+                // the current item's metadata in place so the TV display
+                // follows track changes without interrupting the stream.
+                // (A queued different next track, if any, is left alone:
+                // this call carries no information about it.)
+                val displayTitle = metadata.title.ifBlank { DlnaProtocol.displayTitleFromUri(uri) }
+                val metadataBuilder = current.mediaMetadata.buildUpon()
+                    .setTitle(displayTitle)
+                    .setArtist(metadata.artist.takeIf { it.isNotBlank() })
+                    .setAlbumTitle(metadata.album.takeIf { it.isNotBlank() })
+                    .setArtworkUri(metadata.albumArtUri.takeIf { DlnaProtocol.isHttpUrl(it) }?.let(Uri::parse))
+                val updated = current.buildUpon().setMediaMetadata(metadataBuilder.build()).build()
+                p.replaceMediaItem(p.currentMediaItemIndex, updated)
+                dlnaMetadataUri = uri
+                dlnaMetadataXml = dlnaMetadataXmlFor(uri, metadataXml, metadata)
+                dlnaMetadataDurationMs = metadata.durationMs.coerceAtLeast(0L)
+                return@dlnaOnMain Unit
             }
-            dlnaMetadataDurationMs = metadata.durationMs.coerceAtLeast(0L)
+            // A different URI is the gapless next track. Only queue it behind
+            // a current track this renderer loaded: if local/MPD playback has
+            // taken over the shared queue, a stray SetNext must not splice a
+            // cast track into it. This also covers SetNext sent before Play
+            // (current item loaded by SetAVTransportURI, still stopped): the
+            // item is queued now and preloads once playback prepares.
+            if (current.mediaId != dlnaMetadataUri) {
+                Log.i(TAG, "DLNA SetNext ignored, current item is not DLNA-loaded: ${current.mediaId}")
+                return@dlnaOnMain Unit
+            }
+            val item = buildDlnaMediaItem(uri, metadata)
+            val queuedIndex = queuedDlnaNextIndex(p)
+            if (queuedIndex != null) {
+                // Next track replaced (or re-sent with fresh metadata):
+                // swap the queued item in place, keeping queue size stable.
+                p.replaceMediaItem(queuedIndex, item)
+                Log.i(TAG, "DLNA gapless next replaced: $uri")
+            } else {
+                // Insert right after the current track, not at the end, so
+                // the boundary is gapless even if local items sit further
+                // down the shared queue. ExoPlayer preloads this item while
+                // the current one plays and transitions without a gap.
+                p.addMediaItem(p.currentMediaItemIndex + 1, item)
+                Log.i(TAG, "DLNA gapless next queued: $uri")
+            }
+            dlnaNextUri = uri
+            dlnaNextMetadataXml = dlnaMetadataXmlFor(uri, metadataXml, metadata)
+            dlnaNextDurationMs = metadata.durationMs.coerceAtLeast(0L)
+            Unit
+        }
+
+        override fun clearNextUri() = dlnaOnMain {
+            // Empty NextURI: control point withdrew the next track. Remove
+            // only our queued item; the current track keeps playing.
+            clearDlnaNext(mediaSession?.player)
             Unit
         }
 
@@ -3395,6 +3513,11 @@ class PlaybackService : MediaSessionService() {
         override fun stop() = dlnaOnMain {
             val p = mediaSession?.player ?: throw DlnaProtocol.fault(501, "player not ready")
             dlnaExplicitStop = true
+            // Stop ends the cast session: drop the queued gapless next track
+            // so a later Play restarts the current track alone instead of
+            // silently continuing into a stale next track. The control point
+            // re-sends SetNext if it starts a new session.
+            clearDlnaNext(p)
             try { p.stop() } catch (_: Exception) {}
             Unit
         }

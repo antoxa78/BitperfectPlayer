@@ -23,7 +23,10 @@ data class DlnaSnapshot(
     val volume: Int = 100,
     val muted: Boolean = false,
     val playMode: String = "NORMAL",
-    val actions: String = ""
+    val actions: String = "",
+    /** Gapless next track queued via SetNextAVTransportURI, "" when none. */
+    val nextUri: String = "",
+    val nextMetadataXml: String = ""
 )
 
 /**
@@ -35,12 +38,22 @@ interface DlnaTransport {
     fun snapshot(): DlnaSnapshot
     fun setUri(uri: String, metadataXml: String, metadata: DlnaTrackMetadata)
     /**
-     * Called by SetNextAVTransportURI. Streaming controllers such as pa-dlna
-     * reuse the same HTTP live stream and only update track metadata here when
-     * the next track starts during playback. The default is a no-op for
+     * Called by SetNextAVTransportURI with a non-empty URI. Two cases:
+     * a URI different from the current track is the gapless next track and
+     * must be queued behind the current one so it preloads and the boundary
+     * has no gap (BubbleUPnP-style controllers); the same URI as the current
+     * track is a streaming bridge such as pa-dlna reusing one HTTP live
+     * stream and only updating track metadata. The default is a no-op for
      * transports that only support a single item.
      */
     fun setNextUri(uri: String, metadataXml: String, metadata: DlnaTrackMetadata) {}
+
+    /**
+     * Called by SetNextAVTransportURI with an empty NextURI: the control
+     * point withdrew the queued next track, so drop it. The current track
+     * is not affected.
+     */
+    fun clearNextUri() {}
     fun play()
     fun pause()
     fun stop()
@@ -121,7 +134,11 @@ class DlnaSoapDispatcher(private val transport: DlnaTransport) {
                 val nextMetadataXml = args["NextURIMetaData"] ?: ""
                 val parsed = DlnaProtocol.parseDidlLite(nextMetadataXml)
                 val uri = nextUri.ifBlank { parsed.resourceUrl }.trim()
-                if (uri.isNotEmpty()) {
+                if (uri.isEmpty()) {
+                    // Empty NextURI withdraws a previously queued gapless
+                    // next track; it is not an error.
+                    transport.clearNextUri()
+                } else {
                     if (!DlnaProtocol.isHttpUrl(uri)) {
                         throw DlnaProtocol.fault(714, "Only http/https stream URLs are supported: $uri")
                     }
@@ -143,12 +160,16 @@ class DlnaSoapDispatcher(private val transport: DlnaTransport) {
             "GetMediaInfo" -> {
                 val s = transport.snapshot()
                 listOf(
-                    "NrTracks" to if (s.hasMedia) "1" else "0",
+                    "NrTracks" to when {
+                        !s.hasMedia -> "0"
+                        s.nextUri.isNotEmpty() -> "2"
+                        else -> "1"
+                    },
                     "MediaDuration" to DlnaProtocol.formatDuration(s.durationMs),
                     "CurrentURI" to if (s.hasMedia) s.uri else "",
                     "CurrentURIMetaData" to if (s.hasMedia) s.metadataXml else "",
-                    "NextURI" to "",
-                    "NextURIMetaData" to "",
+                    "NextURI" to if (s.hasMedia) s.nextUri else "",
+                    "NextURIMetaData" to if (s.hasMedia) s.nextMetadataXml else "",
                     "PlayMedium" to if (s.hasMedia) "NETWORK" else "NONE",
                     "RecordMedium" to "NOT_IMPLEMENTED",
                     "WriteStatus" to "NOT_IMPLEMENTED"

@@ -26,9 +26,21 @@ class DlnaControlTest {
             lastNextUri = uri
             lastNextMetadataXml = metadataXml
             lastNextMetadata = metadata
-            if (snap.uri == uri) {
-                snap = snap.copy(metadataXml = metadataXml)
+            snap = if (snap.uri == uri) {
+                // pa-dlna same-stream case: metadata update only.
+                snap.copy(metadataXml = metadataXml)
+            } else {
+                // Gapless case: queued as the next track.
+                snap.copy(nextUri = uri, nextMetadataXml = metadataXml)
             }
+        }
+
+        override fun clearNextUri() {
+            calls.add("clearNextUri")
+            lastNextUri = null
+            lastNextMetadataXml = null
+            lastNextMetadata = null
+            snap = snap.copy(nextUri = "", nextMetadataXml = "")
         }
 
         override fun setUri(uri: String, metadataXml: String, metadata: DlnaTrackMetadata) {
@@ -41,7 +53,10 @@ class DlnaControlTest {
                 transportState = "STOPPED",
                 uri = uri,
                 metadataXml = metadataXml,
-                durationMs = metadata.durationMs
+                durationMs = metadata.durationMs,
+                // A new current URI invalidates any queued next track.
+                nextUri = "",
+                nextMetadataXml = ""
             )
         }
 
@@ -57,7 +72,7 @@ class DlnaControlTest {
 
         override fun stop() {
             calls.add("stop")
-            snap = snap.copy(transportState = "STOPPED")
+            snap = snap.copy(transportState = "STOPPED", nextUri = "", nextMetadataXml = "")
         }
 
         override fun seekTo(positionMs: Long) {
@@ -196,13 +211,14 @@ class DlnaControlTest {
         assertEquals(metadata, transport.lastNextMetadataXml)
         assertEquals("Next Track", transport.lastNextMetadata?.title)
 
-        // Clearing the next URI (empty) is accepted as a no-op by controllers.
+        // Clearing the next URI (empty) withdraws the queued next track.
         transport.calls.clear()
         assertTrue(dispatcher.dispatch(
             DlnaService.AV_TRANSPORT, "SetNextAVTransportURI",
             mapOf("InstanceID" to "0", "NextURI" to "", "NextURIMetaData" to "")
         ).isEmpty())
-        assertTrue(transport.calls.isEmpty())
+        assertEquals(listOf("clearNextUri"), transport.calls)
+        assertEquals("", transport.snap.nextUri)
 
         assertEquals(714, fault {
             dispatcher.dispatch(
@@ -216,6 +232,70 @@ class DlnaControlTest {
                 mapOf("InstanceID" to "7", "NextURI" to "http://host/a.flac", "NextURIMetaData" to "")
             )
         }.code)
+    }
+
+    @Test
+    fun gaplessNextUriIsQueuedReportedAndCleared() {
+        val transport = FakeTransport(mediaSnapshot)
+        val dispatcher = DlnaSoapDispatcher(transport)
+        val nextMetadata = """<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/"><item><dc:title>Second Song</dc:title><res protocolInfo="http-get:*:audio/flac:*">http://192.168.1.5/b.flac</res></item></DIDL-Lite>"""
+
+        // Different URI from the current track: queued as gapless next.
+        dispatcher.dispatch(
+            DlnaService.AV_TRANSPORT, "SetNextAVTransportURI",
+            mapOf(
+                "InstanceID" to "0",
+                "NextURI" to "http://192.168.1.5/b.flac",
+                "NextURIMetaData" to nextMetadata
+            )
+        )
+        assertEquals("http://192.168.1.5/b.flac", transport.snap.nextUri)
+
+        // GetMediaInfo reports both tracks.
+        val media = dispatcher.dispatch(DlnaService.AV_TRANSPORT, "GetMediaInfo", mapOf("InstanceID" to "0")).toMap()
+        assertEquals("2", media["NrTracks"])
+        assertEquals("http://192.168.1.5/a.flac", media["CurrentURI"])
+        assertEquals("http://192.168.1.5/b.flac", media["NextURI"])
+        assertEquals(nextMetadata, media["NextURIMetaData"])
+
+        // Replacing the next track swaps the queued URI.
+        dispatcher.dispatch(
+            DlnaService.AV_TRANSPORT, "SetNextAVTransportURI",
+            mapOf("InstanceID" to "0", "NextURI" to "http://192.168.1.5/c.flac", "NextURIMetaData" to "")
+        )
+        assertEquals("http://192.168.1.5/c.flac", transport.snap.nextUri)
+
+        // Same URI as current (pa-dlna) updates metadata, next stays queued.
+        dispatcher.dispatch(
+            DlnaService.AV_TRANSPORT, "SetNextAVTransportURI",
+            mapOf(
+                "InstanceID" to "0",
+                "NextURI" to "http://192.168.1.5/a.flac",
+                "NextURIMetaData" to "<DIDL-Lite><item/></DIDL-Lite>"
+            )
+        )
+        assertEquals("http://192.168.1.5/c.flac", transport.snap.nextUri)
+
+        // Empty NextURI clears the queued next track.
+        dispatcher.dispatch(
+            DlnaService.AV_TRANSPORT, "SetNextAVTransportURI",
+            mapOf("InstanceID" to "0", "NextURI" to "", "NextURIMetaData" to "")
+        )
+        assertEquals("", transport.snap.nextUri)
+        val cleared = dispatcher.dispatch(DlnaService.AV_TRANSPORT, "GetMediaInfo", mapOf("InstanceID" to "0")).toMap()
+        assertEquals("1", cleared["NrTracks"])
+        assertEquals("", cleared["NextURI"])
+
+        // A new current URI also invalidates a queued next track.
+        dispatcher.dispatch(
+            DlnaService.AV_TRANSPORT, "SetNextAVTransportURI",
+            mapOf("InstanceID" to "0", "NextURI" to "http://192.168.1.5/b.flac", "NextURIMetaData" to "")
+        )
+        dispatcher.dispatch(
+            DlnaService.AV_TRANSPORT, "SetAVTransportURI",
+            mapOf("InstanceID" to "0", "CurrentURI" to "http://192.168.1.5/d.flac", "CurrentURIMetaData" to "")
+        )
+        assertEquals("", transport.snap.nextUri)
     }
 
     @Test

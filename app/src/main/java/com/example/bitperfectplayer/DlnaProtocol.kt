@@ -700,7 +700,11 @@ object DlnaProtocol {
         varAttr("PlaybackStorageMedium", if (snapshot.hasMedia) "NETWORK" else "NONE")
         varAttr("TransportPlaySpeed", "1")
         varAttr("CurrentPlayMode", snapshot.playMode)
-        varAttr("NumberOfTracks", if (snapshot.hasMedia) "1" else "0")
+        varAttr("NumberOfTracks", when {
+            !snapshot.hasMedia -> "0"
+            snapshot.nextUri.isNotEmpty() -> "2"
+            else -> "1"
+        })
         varAttr("CurrentTrack", if (snapshot.hasMedia) "1" else "0")
         varAttr("CurrentMediaDuration", formatDuration(snapshot.durationMs))
         varAttr("CurrentTrackDuration", formatDuration(snapshot.durationMs))
@@ -708,8 +712,8 @@ object DlnaProtocol {
         varAttr("AVTransportURIMetaData", snapshot.metadataXml)
         varAttr("CurrentTrackURI", snapshot.uri)
         varAttr("CurrentTrackMetaData", snapshot.metadataXml)
-        varAttr("NextAVTransportURI", "")
-        varAttr("NextAVTransportURIMetaData", "")
+        varAttr("NextAVTransportURI", if (snapshot.hasMedia) snapshot.nextUri else "")
+        varAttr("NextAVTransportURIMetaData", if (snapshot.hasMedia) snapshot.nextMetadataXml else "")
         varAttr("CurrentTransportActions", snapshot.actions)
         append("</InstanceID></Event>")
     }
