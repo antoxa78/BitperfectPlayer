@@ -1,5 +1,21 @@
 # Changelog
 
+## 3.2.0-beta15 - 2026-12-23
+
+### Added
+
+- **DLNA renderer gapless next-track playback.** `SetNextAVTransportURI` with a different URI now queues the next track as a second MediaItem, letting ExoPlayer preload it and transition gaplessly instead of treating the call as a same-stream metadata update. An empty `NextURI` clears the queued track; same-URI metadata updates (pa-dlna live streams) keep working. `GetMediaInfo` and GENA `LastChange` now report the real `NextURI`, metadata and track count while a track is queued. Unit tests cover queueing, clearing, promotion and the reported properties.
+
+### Fixed
+
+- **Volume blast after switching from direct USB playback to the Android audio path.** Direct-to-delegate sink switches (fallback, format change and tunneling) did not carry the saved volume to the delegate, so a muted or low-volume direct track could fall back to the Android path at full volume. The stored volume is now applied on every delegate switch, and `UsbAudioSink` forwards volume changes during Android-path fallback instead of dropping them. Volume 100% remains bit-perfect.
+
+### Build
+
+- `versionCode` 84, `versionName` `3.2.0-beta15`.
+- Signed release APK: `Bitperfect-Player3.2.0-beta15.release.apk`.
+- Root `./gradlew testDebugUnitTest` now builds: the `probe` helper module compiles against SDK 37.1 to match `androidx.core:core:1.20.0`.
+
 ## 3.2.0-beta14 - 2026-12-22
 
 ### Added
