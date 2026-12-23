@@ -682,8 +682,15 @@ class UsbAudioSink(
         pendingVolume = volume
         if (config.bitPerfectEnabled && usbAudioStream?.isAlive == true) {
             muteDelegateIfNeeded()
-        } else {
+        } else if (delegateMuted) {
+            // Forwards pendingVolume to the delegate and clears the mute.
             unmuteDelegateIfNeeded()
+        } else {
+            // The delegate is the audible path (Android-audio fallback) and no
+            // mute is outstanding: forward the change now. unmuteDelegateIfNeeded()
+            // alone is a no-op in this state, so volume changes during fallback
+            // playback were silently dropped and the old volume kept playing.
+            super.setVolume(volume)
         }
     }
 

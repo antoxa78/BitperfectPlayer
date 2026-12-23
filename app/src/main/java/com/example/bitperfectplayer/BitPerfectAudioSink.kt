@@ -208,6 +208,12 @@ class BitPerfectAudioSink(
         selectedDevice.set(outputDevice)
         delegate.setPreferredDevice(outputDevice)
         delegate.configure(format, specifiedBufferSize, outputChannels)
+        // setVolume() only writes to the path active at the time, so a volume
+        // set while the direct track was playing never reached the delegate.
+        // Re-apply the stored volume on every switch onto the delegate, or it
+        // plays at whatever it last had (1.0 if never set) — a muted/low
+        // direct track followed by a delegate track would blast at full volume.
+        delegate.setVolume(volume)
         delegateConfigured = true
     }
 
@@ -380,6 +386,9 @@ class BitPerfectAudioSink(
             directFormat = null
         }
         delegate.enableTunnelingV21()
+        // Path switch direct -> delegate: carry the stored volume over, as in
+        // applyConfiguration()/fallBackToMedia3Sink().
+        delegate.setVolume(volume)
     }
 
     override fun disableTunneling() {
@@ -537,6 +546,10 @@ class BitPerfectAudioSink(
         directFormat = null
         delegate.setPreferredDevice(routedDevice ?: preferredDevice)
         delegate.configure(format, directBufferSize, null)
+        // The volume was applied to the direct track only (see setVolume);
+        // without this the fallback delegate plays at whatever volume it
+        // last had — 1.0 if it was never set — regardless of mute/low volume.
+        delegate.setVolume(volume)
         delegateConfigured = true
         // play() ran while the sink was in direct mode, when it only started the direct
         // track — the delegate was never started. Without this the fallback path plays
