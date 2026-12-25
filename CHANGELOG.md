@@ -1,5 +1,22 @@
 # Changelog
 
+## 3.2.0-beta18 - 2026-12-25
+
+### Added
+
+- **Playback source indicators for network shares and external drives.** The Now Playing info rows/chips, home-screen Now Playing card, and screensaver now show **Playing from network share** or **Playing from external drive**, matching the existing DLNA indicator. Classification covers SMB/CIFS URIs, removable volumes under `/storage`/`/mnt` (and `/media`), and SAF external-storage documents while leaving internal storage and HTTP streams unmarked.
+- **Audio output path in the audio properties row.** The active output label (for example **USB Audio Driver** or **Bit-perfect Android**) moved from the track header into the accent-tinted properties pills beside codec, bitrate, sample rate and bit depth. Fallback paths such as `Android Audio · no USB DAC` are shown as separate pills, and the row refreshes live when the USB driver claims or releases the DAC.
+
+### Fixed
+
+- **`.ape` playback over DLNA failed with a playback error.** DLNA casts deliver files as `http://` URLs, but the APE/WavPack extractors only accepted `file://`, `smb://` and `content://` sources, so playback fell through to Media3's default extractors (`UnrecognizedInputFormatException`). Added `HttpSacdRandomAccess` with byte-range GET requests, read-ahead caching, redirects and Content-Length probing; APE, WavPack and `.apl` link files now work over HTTP(S).
+
+### Build
+
+- `versionCode` 87, `versionName` `3.2.0-beta18`.
+- Signed release APK: `Bitperfect-Player3.2.0-beta18.release.apk`.
+- 93 unit tests pass.
+
 ## 3.2.0-beta17 - 2026-12-25
 
 ### Added
