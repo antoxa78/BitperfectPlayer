@@ -3260,7 +3260,7 @@ class PlaybackService : MediaSessionService() {
     /** Builds the MediaItem for a DLNA current/next URI. Main thread only. */
     private fun buildDlnaMediaItem(uri: String, metadata: DlnaTrackMetadata): MediaItem {
         val displayTitle = metadata.title.ifBlank { DlnaProtocol.displayTitleFromUri(uri) }
-        val metadataBuilder = MediaMetadata.Builder().setTitle(displayTitle)
+        val metadataBuilder = DlnaPlayback.mark(MediaMetadata.Builder().setTitle(displayTitle))
         if (metadata.artist.isNotBlank()) metadataBuilder.setArtist(metadata.artist)
         if (metadata.album.isNotBlank()) metadataBuilder.setAlbumTitle(metadata.album)
         if (DlnaProtocol.isHttpUrl(metadata.albumArtUri)) {

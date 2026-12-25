@@ -641,6 +641,7 @@ class NowPlayingActivity : BaseActivity() {
         // (e.g. station "Solar Radio High" in title "Solar Radio High [256kbps]")
         if (artist.isNotBlank() && artist != title && !title.startsWith(artist)) appendRow(artist, R.drawable.ic_artist)
         if (album.isNotBlank() && album != title && album != artist) appendRow(album, R.drawable.ic_album_art)
+        if (DlnaPlayback.isDlna(controller)) appendRow(DlnaPlayback.MESSAGE, R.drawable.ic_lan_control)
 
         // The station name is already shown as the album row for streams — don't
         // repeat it in the parentheses (BUG: duplicate items in the screensaver).
@@ -784,6 +785,8 @@ class NowPlayingActivity : BaseActivity() {
         }
         val metaList = mutableListOf<String>()
         if (!queueEmpty) {
+            // Source indicator first so a busy format/station row cannot ellipsize it away.
+            if (DlnaPlayback.isDlna(controller)) metaList.add(DlnaPlayback.MESSAGE)
             val icyName = station ?: albumArtist
             if (!icyName.isNullOrBlank() && icyName != artist && icyName != dispArtist && icyName != dispTrack) metaList.add(icyName)
             if (!genre.isNullOrBlank() && genre != icyName && genre != dispArtist && genre != dispTrack) metaList.add(genre)
