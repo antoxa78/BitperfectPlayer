@@ -1,5 +1,17 @@
 # Changelog
 
+## 3.2.0-beta17 - 2026-12-25
+
+### Added
+
+- **DLNA stream indicator.** Playback loaded by the embedded DLNA renderer is now marked in the MediaItem metadata and displayed as **Playing via DLNA** in the Now Playing info row, as `DLNA stream · Artist` on the home-screen Now Playing card, and as a row in the screensaver. The marker is stored only in memory on the media item (not in the resumed queue), so restored local playback does not show the DLNA label.
+
+### Build
+
+- `versionCode` 86, `versionName` `3.2.0-beta17`.
+- Signed release APK: `Bitperfect-Player3.2.0-beta17.release.apk`.
+- 86 unit tests pass.
+
 ## 3.2.0-beta16 - 2026-12-23
 
 ### Fixed
