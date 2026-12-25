@@ -106,6 +106,12 @@ internal object ApeSupport {
                 "$base/$image"
             }
 
+            "http", "https" -> {
+                if (image.startsWith("/")) return null
+                val base = linkUri.substringBeforeLast('/', "")
+                "$base/$image"
+            }
+
             "file" -> {
                 val parent = link.path?.let(::File)?.parentFile ?: return null
                 Uri.fromFile(File(parent, image)).toString()

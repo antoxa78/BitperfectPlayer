@@ -83,6 +83,7 @@ class NowPlayingActivity : BaseActivity() {
     private var artJob: java.util.concurrent.Future<*>? = null
     private var visible = false
     private var lastIcyInfo: IcyStreamInfo? = null
+    private var lastOutputPathLabel: String = ""
     private val artHttpClient by lazy {
         OkHttpClient.Builder()
             .connectTimeout(10, TimeUnit.SECONDS)
@@ -641,7 +642,7 @@ class NowPlayingActivity : BaseActivity() {
         // (e.g. station "Solar Radio High" in title "Solar Radio High [256kbps]")
         if (artist.isNotBlank() && artist != title && !title.startsWith(artist)) appendRow(artist, R.drawable.ic_artist)
         if (album.isNotBlank() && album != title && album != artist) appendRow(album, R.drawable.ic_album_art)
-        if (DlnaPlayback.isDlna(controller)) appendRow(DlnaPlayback.MESSAGE, R.drawable.ic_lan_control)
+        PlaybackSource.current(controller)?.let { appendRow(it.message, it.iconRes) }
 
         // The station name is already shown as the album row for streams — don't
         // repeat it in the parentheses (BUG: duplicate items in the screensaver).
@@ -786,15 +787,19 @@ class NowPlayingActivity : BaseActivity() {
         val metaList = mutableListOf<String>()
         if (!queueEmpty) {
             // Source indicator first so a busy format/station row cannot ellipsize it away.
-            if (DlnaPlayback.isDlna(controller)) metaList.add(DlnaPlayback.MESSAGE)
+            PlaybackSource.current(controller)?.let { metaList.add(it.message) }
             val icyName = station ?: albumArtist
             if (!icyName.isNullOrBlank() && icyName != artist && icyName != dispArtist && icyName != dispTrack) metaList.add(icyName)
             if (!genre.isNullOrBlank() && genre != icyName && genre != dispArtist && genre != dispTrack) metaList.add(genre)
         }
-        val formatList = format?.let { formatInfoParts(it) } ?: emptyList()
+        // Audio format + active output path share the accent-tinted properties pills.
+        val outputLabel = if (queueEmpty) "" else PlaybackService.outputPathLabel(this, controller.isPlaying)
+        lastOutputPathLabel = outputLabel
+        val formatList = (format?.let { formatInfoParts(it) } ?: emptyList()).toMutableList()
+        if (outputLabel.isNotBlank()) formatList.addAll(outputLabel.split(" · "))
 
         if (metaList.isNotEmpty() || formatList.isNotEmpty()) {
-            // Pills: neutral for station/genre, accent-tinted for the audio format.
+            // Pills: neutral for station/genre/source, accent-tinted for audio format/output.
             textBitrate.ellipsize = null
             textBitrate.text = NowPlayingStyle.chips(metaList, formatList, ColorThemes.current(this), resources.displayMetrics.density)
         } else {
@@ -808,34 +813,25 @@ class NowPlayingActivity : BaseActivity() {
     }
 
     /**
-     * The small header above the title: "TRACK 3 OF 12 · USB AUDIO DRIVER". The
-     * second half is the audio output in use (PlaybackService.outputPathLabel) — the
-     * mode's name, or the real path when playback fell back from it.
+     * The small header above the title: "TRACK 3 OF 12". The audio output in use
+     * lives in the audio properties row with the codec/bitrate/sample-rate chips.
      */
     private fun updateHeaderLine() {
         val controller = mediaController ?: return
-        // Join the phrases with breakable spaces before the dot and a non-breaking
-        // space after it, and keep the spaces inside each phrase non-breaking. When
-        // the header has to wrap beside the brand mark it then breaks between
-        // phrases — "TRACK 3 OF 12 · ANDROID AUDIO" / "· NO USB DAC" — instead of
-        // leaving a lone "DAC".
-        val units = mutableListOf<String>()
-        if (controller.mediaItemCount > 0) {
-            units += "TRACK ${controller.currentMediaItemIndex + 1} OF ${controller.mediaItemCount}"
+        val count = controller.mediaItemCount
+        val text = if (count > 0) {
+            "TRACK ${controller.currentMediaItemIndex + 1} OF $count".replace(' ', '\u00A0')
+        } else {
+            "TRACK 0 OF 0".replace(' ', '\u00A0')
         }
-        units += PlaybackService.outputPathLabel(this, controller.isPlaying).split(" · ")
-        val text = units.joinToString("  ·\u00A0") { it.replace(' ', '\u00A0') }.uppercase()
         if (textPlaylistPos.text.toString() != text) textPlaylistPos.text = text
     }
 
     /**
      * Caps the header's width at the brand mark's left edge only when their rows
-     * actually overlap. With a one-line title the header sits just below the mark,
-     * and the long fallback labels ("Android Audio · no USB DAC", "…USB permission
-     * needed") need the full text-column width; capping them at the mark's edge
-     * cut the output status off even though nothing was in its way. When the rows
-     * do overlap (a two-line title lifts the column), the header wraps instead of
-     * ellipsizing so the status stays readable.
+     * actually overlap. With a one-line title the header sits just below the mark
+     * with the full text-column width; when a two-line title lifts the column it
+     * wraps instead of ellipsizing beside the mark.
      */
     private fun fitHeaderBesideBrand() {
         if (brandMark.width == 0 || textPlaylistPos.height == 0) return
@@ -1161,8 +1157,11 @@ class NowPlayingActivity : BaseActivity() {
                 val icy = PlaybackService.icyInfo
                 if (icy != lastIcyInfo) { lastIcyInfo = icy; updateUI(); refreshScreensaver() }
                 // The output path can change without a player event (the USB driver
-                // claims the DAC a moment after play, or falls back), so poll it.
-                updateHeaderLine()
+                // claims the DAC a moment after play, or falls back), so poll it and
+                // refresh the audio properties row when the label changes.
+                if (PlaybackService.outputPathLabel(this@NowPlayingActivity, c.isPlaying) != lastOutputPathLabel) {
+                    updateUI()
+                }
 
                 if (visible && c.isPlaying) handler.postDelayed(this, PROGRESS_TICK_MS)
             }

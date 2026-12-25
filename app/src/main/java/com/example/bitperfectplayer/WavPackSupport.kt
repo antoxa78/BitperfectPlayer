@@ -19,7 +19,7 @@ import java.io.IOException
 object WavPackSupport {
 
     fun canOpen(uri: String, context: Context?): Boolean = when (Uri.parse(uri).scheme?.lowercase()) {
-        null, "file", "smb" -> true
+        null, "file", "smb", "http", "https" -> true
         "content" -> context != null
         else -> false
     }
@@ -35,6 +35,9 @@ object WavPackSupport {
                 SmbSacdRandomAccess(SmbFile(uri, SmbContext.getContextForUri(uri)))
 
             uri.startsWith("content://", ignoreCase = true) -> openContent(uri, context)
+
+            uri.startsWith("http://", ignoreCase = true) ||
+                uri.startsWith("https://", ignoreCase = true) -> HttpSacdRandomAccess(uri)
 
             else -> {
                 val path = if (uri.startsWith("file:", ignoreCase = true)) {

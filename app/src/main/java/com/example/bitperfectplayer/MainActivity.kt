@@ -168,7 +168,7 @@ class MainActivity : BaseActivity() {
         // (e.g. station "Solar Radio High" in title "Solar Radio High [256kbps]")
         if (artist.isNotBlank() && artist != title && !title.startsWith(artist)) appendRow(artist, R.drawable.ic_artist)
         if (album.isNotBlank() && album != title && album != artist) appendRow(album, R.drawable.ic_album_art)
-        if (DlnaPlayback.isDlna(controller)) appendRow(DlnaPlayback.MESSAGE, R.drawable.ic_lan_control)
+        PlaybackSource.current(controller)?.let { appendRow(it.message, it.iconRes) }
 
         textView.text = sb
         textView.textAlignment = android.view.View.TEXT_ALIGNMENT_CENTER

@@ -548,13 +548,11 @@ class MainFragment : BrowseSupportFragment() {
             // Same track/artist resolution as the full-screen Now Playing activity.
             val info = TrackInfoResolver.resolve(controller, PlaybackService.icyInfo)
             title = info.track
-            subtitle = if (DlnaPlayback.isDlna(controller)) {
-                listOf(DlnaPlayback.SHORT_MESSAGE, info.artist)
+            subtitle = PlaybackSource.current(controller)?.let { source ->
+                listOf(source.shortMessage, info.artist)
                     .filter { it.isNotBlank() }
                     .joinToString(" · ")
-            } else {
-                info.artist
-            }
+            } ?: info.artist
         }
 
         val nowPlayingId = if (isPlaying) "action:NOW_PLAYING:$title" else "action:NOW_PAUSED:$title"
