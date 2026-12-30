@@ -1,5 +1,17 @@
 # Changelog
 
+## 3.2.0-beta19 - 2026-12-30
+
+### Fixed
+
+- **DLNA radio station changes could leave the USB DAC silent.** Replacing the current URI through `SetAVTransportURI` now stops the old playback stream and releases its direct USB `AudioTrack` before loading the new station. An incoming `Play` request waits for the 600 ms USB HAL teardown grace period, then prepares and starts the new stream. Gapless `SetNextAVTransportURI` transitions are unchanged.
+
+### Build
+
+- `versionCode` 88, `versionName` `3.2.0-beta19`.
+- Signed release APK: `Bitperfect-Player3.2.0-beta19.release.apk`.
+- 93 unit tests pass.
+
 ## 3.2.0-beta18 - 2026-12-25
 
 ### Added

@@ -1767,6 +1767,11 @@ class PlaybackService : MediaSessionService() {
     private var dlnaNextMetadataXml: String = ""
     private var dlnaNextDurationMs = 0L
     private var dlnaExplicitStop = false
+    // A DLNA SetAVTransportURI that replaces active playback first releases
+    // the old direct USB AudioTrack. Play may arrive during the HAL teardown
+    // grace period, so hold it until the output can be prepared safely.
+    private var dlnaUsbReadyAtMs = 0L
+    private var dlnaDeferredPlay: Runnable? = null
 
     // ── LAN keep-foreground ───────────────────────────────────────────────────
     // Android TV aggressively kills idle "started" services once the app UI is
@@ -3334,6 +3339,24 @@ class PlaybackService : MediaSessionService() {
     }
 
     /** Main thread only. Builds the snapshot answering Get* actions and GENA events. */
+    private fun cancelDlnaDeferredPlay() {
+        dlnaDeferredPlay?.let { mainHandler.removeCallbacks(it) }
+        dlnaDeferredPlay = null
+    }
+
+    private fun deferDlnaPlay(p: Player, delayMs: Long) {
+        cancelDlnaDeferredPlay()
+        val deferred = Runnable {
+            dlnaDeferredPlay = null
+            if (dlnaExplicitStop || p.mediaItemCount == 0) return@Runnable
+            if (p.playbackState == Player.STATE_ENDED) p.seekTo(0)
+            if (p.playbackState == Player.STATE_IDLE) p.prepare()
+            p.play()
+        }
+        dlnaDeferredPlay = deferred
+        mainHandler.postDelayed(deferred, delayMs)
+    }
+
     private fun buildDlnaSnapshot(): DlnaSnapshot {
         val p = mediaSession?.player
         val item = p?.currentMediaItem
@@ -3347,7 +3370,9 @@ class PlaybackService : MediaSessionService() {
                 actions = ""
             )
         }
-        val state = when (p.playbackState) {
+        val state = if (dlnaDeferredPlay != null) {
+            "TRANSITIONING"
+        } else when (p.playbackState) {
             Player.STATE_BUFFERING -> "TRANSITIONING"
             Player.STATE_READY -> when {
                 p.isPlaying -> "PLAYING"
@@ -3413,9 +3438,31 @@ class PlaybackService : MediaSessionService() {
 
         override fun setUri(uri: String, metadataXml: String, metadata: DlnaTrackMetadata) = dlnaOnMain {
             val p = mediaSession?.player ?: throw DlnaProtocol.fault(501, "player not ready")
+            cancelDlnaDeferredPlay()
             // Pause first: replacing the queue while playWhenReady=true would
             // auto-start the cast before the control point sends Play.
             if (p.playWhenReady) p.pause()
+            val usbOutputActive =
+                bitPerfectManager.findUsbOutputDevice() != null ||
+                usbDacClaimedByDriver() ||
+                usbAudioSink?.ownsUsbDevice == true
+            val hasActiveUsbOutput =
+                p.playbackState != Player.STATE_IDLE &&
+                p.currentMediaItem != null &&
+                usbOutputActive
+            val nowMs = SystemClock.elapsedRealtime()
+            if (hasActiveUsbOutput) {
+                // Replacing a radio URL can otherwise reuse the old direct USB
+                // AudioTrack and leave the DAC silent after the source switch.
+                // Tear it down and let the USB HAL finish before Play prepares
+                // the new stream. Gapless SetNextAVTransportURI is unaffected.
+                Log.i(TAG, "DLNA SetAVTransportURI: releasing old USB output before $uri")
+                stopPlayer("dlnaSetAVTransportURI")
+                dlnaUsbReadyAtMs = nowMs + USB_RESET_TEARDOWN_GRACE_MS
+            } else if (dlnaUsbReadyAtMs <= nowMs) {
+                // Keep an unexpired teardown window across rapid URI changes.
+                dlnaUsbReadyAtMs = 0L
+            }
             // A new current URI invalidates any previously queued gapless
             // next track; setMediaItem replaces the whole queue anyway, so
             // only the stored next slot needs clearing here.
@@ -3496,6 +3543,11 @@ class PlaybackService : MediaSessionService() {
             val p = mediaSession?.player ?: throw DlnaProtocol.fault(501, "player not ready")
             if (p.mediaItemCount == 0) throw DlnaProtocol.fault(701, "No media loaded")
             dlnaExplicitStop = false
+            val teardownRemainingMs = dlnaUsbReadyAtMs - SystemClock.elapsedRealtime()
+            if (teardownRemainingMs > 0) {
+                deferDlnaPlay(p, teardownRemainingMs)
+                return@dlnaOnMain Unit
+            }
             if (p.playbackState == Player.STATE_ENDED) p.seekTo(0)
             if (p.playbackState == Player.STATE_IDLE) p.prepare()
             p.play()
@@ -3505,6 +3557,7 @@ class PlaybackService : MediaSessionService() {
         override fun pause() = dlnaOnMain {
             val p = mediaSession?.player ?: throw DlnaProtocol.fault(501, "player not ready")
             if (p.mediaItemCount == 0) throw DlnaProtocol.fault(701, "No media loaded")
+            cancelDlnaDeferredPlay()
             dlnaExplicitStop = false
             p.pause()
             Unit
@@ -3512,6 +3565,8 @@ class PlaybackService : MediaSessionService() {
 
         override fun stop() = dlnaOnMain {
             val p = mediaSession?.player ?: throw DlnaProtocol.fault(501, "player not ready")
+            cancelDlnaDeferredPlay()
+            dlnaUsbReadyAtMs = 0L
             dlnaExplicitStop = true
             // Stop ends the cast session: drop the queued gapless next track
             // so a later Play restarts the current track alone instead of
