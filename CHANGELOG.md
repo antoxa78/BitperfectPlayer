@@ -1,5 +1,19 @@
 # Changelog
 
+## 3.3.0-beta2 - 2027-01-01
+
+### Added
+
+- **Signal honesty badge on Now Playing.** The track header now shows **BIT-PERFECT** only when the active path is verified (USB driver holding the DAC or Android accepting the bit-perfect mixer preference), **RESAMPLED** when playback is confirmed to use the standard mixer, and hides the badge while inactive, reconnecting, verifying Strict USB or unknown.
+- **Now Playing home card artwork and progress.** The home-screen Now Playing card shows embedded cover art when available and a bottom progress bar driven by a throttled ticker that backs off while the card is off-screen.
+- **Higher-contrast home cards and stronger focus.** Brighter card surfaces/subtitles and a double-layer focus ring with accent halo improve readability and focused-card visibility from TV distance.
+
+### Build
+
+- `versionCode` 90, `versionName` `3.3.0-beta2`.
+- Signed release APK: `Bitperfect-Player3.3.0-beta2.release.apk`.
+- 142 unit tests pass (130 app, 7 USB driver, 5 USB wrapper).
+
 ## 3.3.0-beta1 - 2027-01-01
 
 ### Added
