@@ -11,6 +11,7 @@
  */
 
 #include "usb-audio-output.h"
+#include "usb-audio-mute.h"
 
 #include <jni.h>
 #include <android/log.h>
@@ -613,7 +614,7 @@ extern "C" {
 JNIEXPORT jlong JNICALL
 Java_com_decent_usbaudio_UsbAudioStream_nativeUsbAudioCreate(
         JNIEnv *, jobject, jint fd, jint ifId, jint epOut, jint epFb,
-        jint rate, jint ch, jint bits, jint maxPkt) {
+        jint rate, jint ch, jint bits, jint maxPkt, jint strictResolution) {
     LOGI("Create: fd=%d ep=0x%02x rate=%d ch=%d bits=%d maxPkt=%d",
          fd, epOut, rate, ch, bits, maxPkt);
     // Refuse formats whose URBs would not fit the fixed ring-slot buffers
@@ -636,6 +637,7 @@ Java_com_decent_usbaudio_UsbAudioStream_nativeUsbAudioCreate(
     ctx->sampleRate = rate;
     ctx->channelCount = ch;
     ctx->bitDepth = bits;
+    ctx->strictResolution = strictResolution;
     ctx->bytesPerSample = bits / 8;
     ctx->bytesPerFrame = (bits / 8) * ch;
     ctx->maxPacketSize = maxPkt;
@@ -883,6 +885,14 @@ Java_com_decent_usbaudio_UsbAudioStream_nativeUsbAudioStop(
 }
 
 JNIEXPORT void JNICALL
+Java_com_decent_usbaudio_UsbAudioStream_nativeSetMute(
+        JNIEnv *, jobject, jlong h, jboolean muted, jboolean dop) {
+    using Mute = UsbAudioContext::Mute;
+    auto *ctx = reinterpret_cast<UsbAudioContext *>(h);
+    ctx->mute.store(!muted ? Mute::Off : dop ? Mute::Dop : Mute::Pcm);
+}
+
+JNIEXPORT void JNICALL
 Java_com_decent_usbaudio_UsbAudioStream_nativeFlush(JNIEnv *, jobject, jlong h) {
     if (h) flushUsbAudio(reinterpret_cast<UsbAudioContext *>(h));
 }
@@ -1099,7 +1109,14 @@ static bool submitPackets(UsbAudioContext *ctx, const uint8_t *data, int bytes, 
             LOGE("USB audio completion failed or timed out");
             return failWrite(ctx);
         }
-        memcpy(ctx->ring[ctx->submitIdx].buffer, data, used);
+        // Both the native FLAC engine and the Media3 writer submit here.
+        auto *out = ctx->ring[ctx->submitIdx].buffer;
+        const auto mute = ctx->mute.load(std::memory_order_relaxed);
+        if (mute == UsbAudioContext::Mute::Off) {
+            memcpy(out, data, used);
+        } else {
+            writeUsbSilence(out, data, used, ctx->bytesPerSample, mute == UsbAudioContext::Mute::Dop);
+        }
         if (submitRingUrb(ctx, packets, count, used) < 0) return failWrite(ctx);
         ctx->frameAccumulator = phase;
         bytes -= used;

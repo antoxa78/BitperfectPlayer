@@ -1,5 +1,42 @@
 # Changelog
 
+## 3.3.0-beta1 - 2027-01-01
+
+### Added
+
+- **Signal Path panel.** Long-press the DAC button on Now Playing to inspect the selected source format, decoder output, Android AudioTrack/mixer status or active USB stream, USB slot width versus advertised DAC resolution, clock readback and fixed/muted volume state. DAC details remain available from the same dialog.
+- **Strict USB output mode.** Opt-in fourth audio output mode that requires verified USB delivery: sample-rate readback, matching channel count and integer PCM/DoP within the DAC's advertised resolution. Float decoder output is accepted only when every sample maps exactly to the integer grid. Verification failures, format changes and disconnects stop playback instead of falling back to Android audio.
+- **Improved network recovery.** HTTP/HTTPS/SMB retries use bounded backoff (2, 4, 8, 16 and 30 seconds), restore the retry budget after 30 seconds of stable playback, restart live streams at their default position, refresh SMB handles after premature EOF, and skip permanent failures (authentication, missing files, TLS and permanent HTTP 4xx responses). Pause and Stop cancel pending recovery.
+- **Regression coverage** for audio-mode migration/DAC switching, pending reconnect cancellation, DLNA station switching and USB teardown ordering, strict USB output, DLNA volume/mute, queue selection/restoration and native USB PCM/DoP silence.
+
+### Changed
+
+- **DLNA USB station switching and deferred play** now share the central deferred-playback scheduler. Replacing a live station releases the old USB output before loading the new stream and preserves the remaining teardown grace period across rapid URI changes and Stop → SetURI → Play sequences.
+- **DLNA volume** reports fixed USB level honestly: 0 (mute) and 100 are accepted, intermediate levels return the fixed-volume fault, and Android fallback retains digital volume control.
+- **USB format parsing** uses the claimed playback interface, selects the endpoint from the chosen alternate setting, and distinguishes container width from valid advertised resolution.
+- **USB mute** is applied at native URB packet submission for both PCM and DoP, so zero volume is true silence while nonzero bit-perfect audio remains unscaled.
+- **Playlist dialog** binds from an immutable snapshot, refreshes on timeline changes and rejects stale clicks after remote queue replacement/clear.
+- **Source namespace** is `com.antoxa78.bitperfectplayer`; the existing `applicationId` is unchanged for in-place upgrades. A manifest activity alias keeps the original `com.example.bitperfectplayer.UsbAttachActivity` identity so the Android "Remember DAC Permission" setting survives the rename.
+- **Maintainability refactor:** DLNA transport moved to `DlnaTransportController`; USB detection, routing diagnostics and permission gating moved to `UsbAudioSupport`/`UsbPermissionGate`; playback recovery moved to `PlaybackRecoveryEngine`; queue persistence moved out of the service; launcher settings, file browsing and library scanning moved to `MainSettings`, `FileBrowser` and `LibraryScanner`; `AppSettings` is now used as the typed preference layer.
+- **Startup performance:** persisted queue decoding and recent/share/folder JSON parsing run off the main thread; large launcher data populates adapters asynchronously.
+
+### Performance
+
+- **Queue persistence** serializes the full playlist only when the timeline/playlist changes. Track transitions update only selection metadata and index/position, and the periodic position saver updates only index/position.
+- **MPD library** compiles filter predicates/regexes once per query, skips rebuilding queue IDs while the timeline is unchanged, and reuses cached metadata for unchanged files on rescans.
+- **File scans/sorts** classify extensions once, avoid repeated lower-casing and remote `isDirectory()` calls, use allocation-free natural-number comparison, and recycle intermediate album-art scaling bitmaps.
+- **Main-thread churn** reduced by coalescing wake-lock updates, hoisting DLNA regex parsing, sharing title delimiters and avoiding per-tick `String.format` time construction.
+
+### Fixed
+
+- **DLNA AVTransport controls returned UPnP 501 on 3.3.0-beta1.** The service-to-DLNA host callback for active USB output resolved to itself and overflowed the stack during `SetAVTransportURI`. It now explicitly calls the service implementation; SetAVTransportURI, SetNextAVTransportURI, Play, Pause, Stop and Seek verified on the Shield.
+
+### Build
+
+- `versionCode` 89, `versionName` `3.3.0-beta1`.
+- Signed release APK: `Bitperfect-Player3.3.0-beta1.release.apk`.
+- 141 unit tests pass (129 app, 7 USB driver, 5 USB wrapper).
+
 ## 3.2.0-beta19 - 2026-12-30
 
 ### Fixed

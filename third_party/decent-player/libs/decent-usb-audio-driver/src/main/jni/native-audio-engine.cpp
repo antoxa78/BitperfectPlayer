@@ -394,6 +394,8 @@ static void *prepareThreadFunc(void *arg) {
 
 /** True if this engine can play [bits]-per-sample PCM into its USB format. */
 static bool isSupportedSourceDepth(const NativeAudioEngine *engine, int bits) {
+    const int limit = engine->usbCtx->strictResolution;
+    if (limit && bits > limit) return false;
     // Only the exact (lossless) conversions the decode loop implements. Anything
     // else is refused, so the caller plays the track through the ExoPlayer
     // pipeline instead of the engine dying on its first frame (which the sink
@@ -664,6 +666,14 @@ Java_com_decent_usbaudio_NativeAudioEngine_nativeCreateFromFd(
     {
         int srcBits = (int)parser->getBitsPerSample();
         int dacBits = usbCtx->bitDepth;
+        // An Android decoder can expose a narrower PCM format than the FLAC.
+        // Do not silently use that path for a known resolution mismatch.
+        if (usbCtx->strictResolution && srcBits > usbCtx->strictResolution) {
+            usbCtx->writeFailed.store(true);
+            delete parser;
+            delete ds;
+            return 0;
+        }
         bool ok = srcBits == dacBits ||
                   (dacBits == 32 && (srcBits == 16 || srcBits == 24)) ||
                   (dacBits == 24 && srcBits == 16);

@@ -175,7 +175,7 @@ jmethodID g_lengthMethod = nullptr;
 bool resolveReaderMethods(JNIEnv *env) {
     pthread_mutex_lock(&g_methodLock);
     if (!g_readMethod || !g_lengthMethod) {
-        jclass cls = env->FindClass("com/example/bitperfectplayer/SacdRandomAccess");
+        jclass cls = env->FindClass("com/antoxa78/bitperfectplayer/SacdRandomAccess");
         if (cls) {
             g_readMethod = env->GetMethodID(cls, "read", "(J[BI)I");
             g_lengthMethod = env->GetMethodID(cls, "length", "()J");
@@ -255,7 +255,7 @@ std::string tagField(APE::IAPETag *tag, const APE::str_utfn *name) {
 } // namespace
 
 extern "C" JNIEXPORT jlong JNICALL
-Java_com_example_bitperfectplayer_ApeBridge_nativeOpen(
+Java_com_antoxa78_bitperfectplayer_ApeBridge_nativeOpen(
     JNIEnv *env, jobject, jobject reader, jlong startBlock, jlong finishBlock) {
     if (!reader || !resolveReaderMethods(env)) return 0;
 
@@ -326,7 +326,7 @@ Java_com_example_bitperfectplayer_ApeBridge_nativeOpen(
 }
 
 extern "C" JNIEXPORT jlongArray JNICALL
-Java_com_example_bitperfectplayer_ApeBridge_nativeInfo(JNIEnv *env, jobject, jlong handle) {
+Java_com_antoxa78_bitperfectplayer_ApeBridge_nativeInfo(JNIEnv *env, jobject, jlong handle) {
     ApeCtx *ctx = handleToCtx(handle);
     const jlong values[10] = {
         ctx ? ctx->sampleRate : 0,
@@ -346,7 +346,7 @@ Java_com_example_bitperfectplayer_ApeBridge_nativeInfo(JNIEnv *env, jobject, jlo
 }
 
 extern "C" JNIEXPORT jint JNICALL
-Java_com_example_bitperfectplayer_ApeBridge_nativeReadPcm(
+Java_com_antoxa78_bitperfectplayer_ApeBridge_nativeReadPcm(
     JNIEnv *env, jobject, jlong handle, jbyteArray out, jint blocks) {
     ApeCtx *ctx = handleToCtx(handle);
     if (!ctx || !ctx->decoder || !out || blocks <= 0) return -1;
@@ -378,7 +378,7 @@ Java_com_example_bitperfectplayer_ApeBridge_nativeReadPcm(
 }
 
 extern "C" JNIEXPORT jint JNICALL
-Java_com_example_bitperfectplayer_ApeBridge_nativeSeek(
+Java_com_antoxa78_bitperfectplayer_ApeBridge_nativeSeek(
     JNIEnv *, jobject, jlong handle, jlong block) {
     ApeCtx *ctx = handleToCtx(handle);
     if (!ctx || !ctx->decoder) return -1;
@@ -389,12 +389,12 @@ Java_com_example_bitperfectplayer_ApeBridge_nativeSeek(
 }
 
 extern "C" JNIEXPORT void JNICALL
-Java_com_example_bitperfectplayer_ApeBridge_nativeClose(JNIEnv *env, jobject, jlong handle) {
+Java_com_antoxa78_bitperfectplayer_ApeBridge_nativeClose(JNIEnv *env, jobject, jlong handle) {
     destroyCtx(env, handleToCtx(handle));
 }
 
 extern "C" JNIEXPORT jbyteArray JNICALL
-Java_com_example_bitperfectplayer_ApeBridge_nativeReadCoverArt(
+Java_com_antoxa78_bitperfectplayer_ApeBridge_nativeReadCoverArt(
     JNIEnv *env, jobject, jlong handle) {
     ApeCtx *ctx = handleToCtx(handle);
     if (!ctx || !ctx->decoder) return nullptr;
@@ -428,7 +428,7 @@ Java_com_example_bitperfectplayer_ApeBridge_nativeReadCoverArt(
 }
 
 extern "C" JNIEXPORT jstring JNICALL
-Java_com_example_bitperfectplayer_ApeBridge_nativeReadTags(JNIEnv *env, jobject, jlong handle) {
+Java_com_antoxa78_bitperfectplayer_ApeBridge_nativeReadTags(JNIEnv *env, jobject, jlong handle) {
     ApeCtx *ctx = handleToCtx(handle);
     if (!ctx || !ctx->decoder) return env->NewStringUTF("{}");
 

@@ -87,20 +87,28 @@
              Settings → USB DAC → Remember DAC Permission (DacPermissionMemory). -->
         <activity
             android:name=".UsbAttachActivity"
-            android:enabled="true"
-            android:exported="true"
+            android:exported="false"
             android:excludeFromRecents="true"
             android:noHistory="true"
             android:taskAffinity=""
             android:label="@string/app_name"
-            android:theme="@android:style/Theme.NoDisplay">
+            android:theme="@android:style/Theme.NoDisplay" />
+
+        <!-- Android keys component overrides by the full component name. Keep
+             the pre-rename identity as the only USB handler, including when
+             a user disabled it before upgrading. -->
+        <activity-alias
+            android:name="com.example.bitperfectplayer.UsbAttachActivity"
+            android:targetActivity=".UsbAttachActivity"
+            android:enabled="true"
+            android:exported="true">
             <intent-filter>
                 <action android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" />
             </intent-filter>
             <meta-data
                 android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED"
                 android:resource="@xml/usb_audio_device_filter" />
-        </activity>
+        </activity-alias>
 
         <activity
             android:name=".NowPlayingActivity"

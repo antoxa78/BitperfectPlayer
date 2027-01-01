@@ -18,7 +18,7 @@ fun prop(name: String): String? = localProperties.getProperty(name)
     ?: providers.gradleProperty(name).orNull
 
 android {
-    namespace = "com.example.bitperfectplayer"
+    namespace = "com.antoxa78.bitperfectplayer"
     compileSdk {
         version = release(37) {
             minorApiLevel = 1
@@ -29,8 +29,8 @@ android {
         applicationId = "com.github.antoxa78.bitperfectplayer"
         minSdk = 28
         targetSdk = 36
-        versionCode = 88
-        versionName = "3.2.0-beta19"
+        versionCode = 89
+        versionName = "3.3.0-beta1"
 
         buildConfigField("long", "BUILD_TIME", "${System.currentTimeMillis()}L")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -102,6 +102,10 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_11
         targetCompatibility = JavaVersion.VERSION_11
+    }
+
+    testOptions {
+        unitTests.isReturnDefaultValues = true
     }
 }
 

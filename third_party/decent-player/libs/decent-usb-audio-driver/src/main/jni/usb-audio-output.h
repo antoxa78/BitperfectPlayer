@@ -76,11 +76,14 @@ struct UsbAudioContext {
     int32_t sampleRate;
     int32_t channelCount;
     int32_t bitDepth;
+    int32_t strictResolution; // valid bits in the slot, or zero for best-effort playback
     int32_t bytesPerSample;
     int32_t bytesPerFrame;
     int32_t maxPacketSize;
 
     std::atomic<bool> running;
+    enum class Mute { Off, Pcm, Dop };
+    std::atomic<Mute> mute{Mute::Off};
 
     /** Scratch buffer for PCM format conversion (float -> int16/24/32). */
     uint8_t *transferBuffer;

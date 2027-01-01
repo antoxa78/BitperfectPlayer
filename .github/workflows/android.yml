@@ -37,7 +37,12 @@ jobs:
       # ARM ABIs only, so the x86_64 emulator cannot install it. Those tests
       # need a real Android TV device (see app/src/androidTest).
       - name: Run unit tests
-        run: ./gradlew :app:testDebugUnitTest --stacktrace
+        run: ./gradlew testDebugUnitTest --stacktrace
+
+      - name: Check USB silence for PCM and DoP
+        run: |
+          c++ -std=c++11 -Wall -Wextra -Werror app/src/test/cpp/usb_audio_mute_test.cpp -o "$RUNNER_TEMP/usb_audio_mute_test"
+          "$RUNNER_TEMP/usb_audio_mute_test"
 
       # Android lint is not run here: :app:lintDebug takes over 25 minutes on
       # hosted runners. Run it locally instead (./gradlew :app:lintDebug).

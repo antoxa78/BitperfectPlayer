@@ -34,5 +34,7 @@ data class UsbAudioSinkConfig(
      * a denial it is raised again on every track. Hosts that request permission
      * themselves, before starting playback, should set this to false.
      */
-    val requestPermissionOnConfigure: Boolean = true
+    val requestPermissionOnConfigure: Boolean = true,
+    /** Require verified USB output and refuse fallback to Android audio. */
+    val strict: Boolean = false
 )

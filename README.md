@@ -51,9 +51,37 @@ Enjoying the app? A small donation is greatly appreciated and helps keep the pro
 | Playlists & cue sheets | `.m3u`, `.m3u8`, `.cue` |
 
 Whether playback is truly bit-perfect depends on your device, Android
-version, output path and DAC. The Now Playing screen shows the actual sample
-rate, bit depth and bitrate being delivered, so you can verify what your DAC
-receives instead of trusting a badge.
+version, output path and DAC. The Now Playing row shows the selected source
+format. Long-press the DAC icon to open **Signal Path** and compare the source,
+decoded format, Android track or USB stream, mixer status and readback.
+
+## Audio output and recovery
+
+*   **Bit-perfect Android**: a direct `AudioTrack` at the source rate, requesting
+    a bit-perfect mixer on Android 14+. The panel reports whether that preference
+    was accepted; it does not claim the mixer changed if it was unavailable.
+*   **Bit-perfect (USB driver)**: the app's userspace USB Audio driver streams
+    directly to the DAC, with automatic fallback to Android audio when needed.
+*   **Strict bit-perfect (USB only)**: requires verified USB output. The DAC must
+    report the requested sample rate, accept the channel count, and support the
+    decoded PCM within its advertised integer resolution, or accept DoP. Float
+    decoder output is accepted only when every sample maps exactly to that
+    resolution. Missing verification, format changes and disconnects stop
+    playback rather than falling back or converting. Some DACs do not implement
+    sample-rate readback and therefore cannot pass Strict mode.
+*   **Standard Android**: the normal Android audio pipeline and mixer.
+
+USB slots and DAC resolution are reported separately: a 32-bit USB subslot may
+carry only 24 valid bits. Clock confirmation comes from reading back the DAC's
+sample-rate control during stream setup (not a continuous measurement). Android
+`AudioTrack` configuration does not reveal the device's actual hardware rate, so
+that value is shown as unknown rather than guessed.
+
+Network playback over HTTP/HTTPS or SMB retries temporary failures after 2, 4,
+8, 16 and 30 seconds, cancelling on Pause or Stop and restoring the budget after
+30 seconds of stable playback. Authentication failures, missing files, other
+TLS failures and permanent HTTP 4xx responses (except 408/429) are not retried.
+Live streams restart at their default position; SMB retries refresh handles.
 
 ## Requirements
 
@@ -75,7 +103,7 @@ receives instead of trusting a badge.
 *   **Browsing**: Use the D-pad to navigate rows.
 *   **Adding Music**: Go to "Actions" and choose "Internal Storage" or "Add SMB Source".
 *   **Playlist Management**: While browsing, long-press a folder to "Add All" or "Replace" your current playlist.
-*   **Now Playing**: Access the "Now Playing" row at the top to see high-res audio details and control playback.
+*   **Now Playing**: Access the "Now Playing" row at the top to see high-res audio details and control playback. Long-press the DAC icon to open **Signal Path**; the **DAC details** button shows the connected USB device's capabilities.
 *   **Exit**: Use the dedicated "Exit" button in the main menu to completely release audio resources and close the app.
 
 ## Remote Control
@@ -109,8 +137,12 @@ act as a cast target on your local network:
    Windows' "Cast to Device", etc. — open the renderer list and select
    **Bitperfect Player (…)**.
 3. Pick music in the controller and play it on the TV. Playback, pause, stop,
-   seek and volume are controlled from the casting app; the player's queue
+   seek and mute are controlled from the casting app; the player's queue
    switches to the cast track.
+
+With the USB driver active, adjust listening volume on the DAC or amplifier.
+DLNA volume accepts 0 (silence) and 100 (full level); intermediate levels
+return a fixed-volume error. Android audio fallback retains digital volume control.
 
 The renderer advertises itself via SSDP and serves AVTransport:1,
 RenderingControl:1 and ConnectionManager:1. It accepts `http`/`https` audio
@@ -144,7 +176,7 @@ line:
 git clone https://github.com/antoxa78/BitperfectPlayer.git
 cd BitperfectPlayer
 ./gradlew :app:assembleDebug        # debug APK
-./gradlew :app:testDebugUnitTest    # JVM unit tests
+./gradlew testDebugUnitTest         # JVM unit tests (app and vendored USB libraries)
 ./gradlew :app:lintDebug            # Android lint
 ```
 

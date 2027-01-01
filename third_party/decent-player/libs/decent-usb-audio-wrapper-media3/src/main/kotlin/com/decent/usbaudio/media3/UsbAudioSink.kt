@@ -50,7 +50,14 @@ class UsbAudioSink(
 ) : ForwardingAudioSink(delegate) {
 
     /** Source file bit depth (16, 24, 32). Auto-detected from NativeAudioEngine. */
-    private var trackBitDepth: Int = 0
+    @Volatile private var trackBitDepth: Int = 0
+    @Volatile private var output: UsbOutput? = null
+    @Volatile var outputFailure: String? = null
+        private set
+    val activeOutput: UsbOutput? get() = output
+    val nativeFlacBits: Int? get() = trackBitDepth.takeIf { isNativeEngineActive && it > 0 }
+    val inputFormat: Format? get() = usbInputFormat
+    @Volatile private var reconfiguring = false
 
     /** True when the native engine is running. Read by [NativeEngineAwareLoadControl]
      *  to stop ExoPlayer from loading data (prevents SD card I/O contention).
@@ -99,7 +106,11 @@ class UsbAudioSink(
                 val encoding = deferredEncoding
                 hasDeferredConfig = false
                 Log.i(TAG, "cleanupFinishedEngine: applying deferred config rate=$rate (background)")
-                Thread({ configureUsbBitPerfect(rate, channels, encoding) }, "usbDeferredConfig").start()
+                reconfiguring = true
+                Thread({
+                    try { configureUsbBitPerfect(rate, channels, encoding) }
+                    finally { reconfiguring = false }
+                }, "usbDeferredConfig").start()
             }
             return true
         }
@@ -109,6 +120,7 @@ class UsbAudioSink(
     /** Creates a native engine if the USB stream is ready and no engine exists.
      *  Replaces the streaming thread fallback if one was set up due to rate mismatch. */
     private fun createEngineIfNeeded() {
+        if (reconfiguring) return
         if (nativeEngine?.isRunning == true) return  // already running
         val stream = usbAudioStream
         if (stream != null && stream.isAlive) {
@@ -183,7 +195,7 @@ class UsbAudioSink(
     @Volatile private var currentEncoding: Int = C.ENCODING_PCM_16BIT
     @Volatile private var currentSampleRate: Int = 0
     @Volatile private var currentChannelCount: Int = 0
-    private var pendingVolume: Float = 1f
+    @Volatile private var pendingVolume: Float = 1f
     private var delegateMuted: Boolean = false
     private var handleBufferCallCount: Long = 0
 
@@ -195,7 +207,7 @@ class UsbAudioSink(
     private var usbStartMediaTimeUs: Long = 0L
     private var usbStartMediaTimeNeedsInit: Boolean = true
     private var handledEndOfStream: Boolean = false
-    private var usbInputFormat: Format? = null
+    @Volatile private var usbInputFormat: Format? = null
 
     /** ExoPlayer's window offset, captured once per track. Never reset by flush.
      *  Used to convert between ExoPlayer timeline and FLAC absolute position. */
@@ -262,7 +274,10 @@ class UsbAudioSink(
 
 
     override fun configure(inputFormat: Format, specifiedBufferSize: Int, outputChannels: IntArray?) {
+        outputFailure = null
         usbInputFormat = inputFormat
+        // A same-rate track change may reuse the stream across PCM and DoP.
+        updateUsbMute()
         reclaimAfterIdleRelease = false   // configure() (re)opens the USB stream itself
         val enc = inputFormat.pcmEncoding
         if (enc != Format.NO_VALUE) currentEncoding = enc
@@ -337,7 +352,8 @@ class UsbAudioSink(
                 // USB stream creation failed — fall through to delegate path so
                 // BitPerfectAudioSink can route via the system audio stack instead
                 // of pinning the delegate to the speaker with no USB stream to use.
-                Log.w(TAG, "USB stream creation failed — falling back to system audio")
+                if (outputFailure == null) outputFailure = "USB stream could not open"
+                Log.w(TAG, outputFailure.orEmpty())
             } else if (device != null && config.requestPermissionOnConfigure) {
                 Log.w(TAG, "USB DAC found but no permission — requesting")
                 usbAudioDevice.requestPermission(device) { granted ->
@@ -346,10 +362,13 @@ class UsbAudioSink(
             } else if (device != null) {
                 // The host owns the permission request (see
                 // UsbAudioSinkConfig.requestPermissionOnConfigure).
-                Log.w(TAG, "USB DAC found but no permission — using system audio for this track")
-            }
+                outputFailure = "USB permission needed"
+            } else outputFailure = "No USB DAC connected"
         }
 
+        if (config.strict) {
+            throw AudioSink.ConfigurationException(outputFailure ?: "USB output unavailable", inputFormat)
+        }
         super.configure(inputFormat, specifiedBufferSize, outputChannels)
 
         if (usbAudioStream != null && !config.bitPerfectEnabled) {
@@ -365,6 +384,7 @@ class UsbAudioSink(
         presentationTimeUs: Long,
         encodedAccessUnitCount: Int
     ): Boolean {
+        if (reconfiguring) return false
         checkUsbWriteError()
         if (config.bitPerfectEnabled && reclaimAfterIdleRelease && usbAudioStream == null) {
             // Keep the DAC released while paused, and wait for an in-flight
@@ -411,6 +431,7 @@ class UsbAudioSink(
             // try creating one now (path and USB rate should both be correct by this point)
             if (nativeEngine == null && usbStreamingThread == null) {
                 startNativeEngineIfFlac(stream)
+                checkUsbWriteError()
                 // Engine starts paused. The usbStartMediaTimeNeedsInit block below
                 // will capture presentationTimeUs and seek to the correct position.
             }
@@ -494,7 +515,14 @@ class UsbAudioSink(
                 return true
             }
 
-            val thread = usbStreamingThread ?: return true
+            if (config.strict) {
+                val usb = output ?: rejectOutput("USB stream lost")
+                val format = usbInputFormat ?: rejectOutput("Unknown input format")
+                if (usb.rate != format.sampleRate || usb.channels != format.channelCount)
+                    rejectOutput("USB format changed")
+                usb.pcmError(currentEncoding)?.let { rejectOutput(it) }
+            }
+            val thread = usbStreamingThread ?: return false
 
             // Backpressure: if queue is nearly full, tell ExoPlayer to retry later.
             // This paces the renderer to the USB DAC's consumption rate without
@@ -511,6 +539,14 @@ class UsbAudioSink(
                 if (totalSamples > 0) {
                     val floatBuf = thread.obtainFloatArray(totalSamples)
                     snapshot.asFloatBuffer().get(floatBuf)
+                    if (config.strict) {
+                        val usb = output ?: rejectOutput("USB stream lost")
+                        for (i in 0 until totalSamples) {
+                            if (!usb.isExactFloat(floatBuf[i])) {
+                                rejectOutput("Float PCM is not exact at ${usb.resolutionBits}-bit")
+                            }
+                        }
+                    }
                     if (handleBufferCallCount <= 3) {
                         Log.i(TAG, "handleBuffer #$handleBufferCallCount: FLOAT samples=$totalSamples")
                     }
@@ -535,13 +571,21 @@ class UsbAudioSink(
         }
 
         checkUsbWriteError()
+        if (config.strict) rejectOutput(outputFailure ?: "USB stream lost")
         unmuteDelegateIfNeeded()
         return super.handleBuffer(buffer, presentationTimeUs, encodedAccessUnitCount)
+    }
+
+    private fun rejectOutput(reason: String): Nothing {
+        outputFailure = reason
+        throw AudioSink.WriteException(android.media.AudioTrack.ERROR_INVALID_OPERATION,
+            usbInputFormat ?: Format.Builder().build(), false)
     }
 
     private fun checkUsbWriteError() {
         val format = usbInputFormat ?: return
         if (usbAudioStream?.hasWriteError == true) {
+            if (outputFailure == null) outputFailure = "USB audio transfer failed"
             throw AudioSink.WriteException(android.media.AudioTrack.ERROR, format, false)
         }
     }
@@ -678,8 +722,20 @@ class UsbAudioSink(
         super.pause()
     }
 
+    // USB bypasses the Android mixer. Only zero gain is supported; all
+    // nonzero levels pass through unchanged for bit-perfect playback.
+    private fun updateUsbMute() {
+        val stream = usbAudioStream ?: return
+        // Read the desired state under the same lock as release and setMute:
+        // deferred stream creation can race a renderer volume message.
+        synchronized(stream) {
+            stream.setMute(pendingVolume == 0f, usbInputFormat?.label?.contains("DoP") == true)
+        }
+    }
+
     override fun setVolume(volume: Float) {
         pendingVolume = volume
+        updateUsbMute()
         if (config.bitPerfectEnabled && usbAudioStream?.isAlive == true) {
             muteDelegateIfNeeded()
         } else if (delegateMuted) {
@@ -799,7 +855,8 @@ class UsbAudioSink(
             sampleRate = sampleRate,
             channelCount = channelCount,
             bitDepth = bitDepth,
-            maxPacketSize = deviceInfo.maxPacketSize
+            maxPacketSize = deviceInfo.maxPacketSize,
+            strictResolution = if (config.strict) deviceInfo.resolutionBits else 0
         )
 
         if (!stream.isReady) {
@@ -837,7 +894,8 @@ class UsbAudioSink(
                 sampleRate = sampleRate,
                 channelCount = channelCount,
                 bitDepth = bitDepth,
-                maxPacketSize = deviceInfo.maxPacketSize
+                maxPacketSize = deviceInfo.maxPacketSize,
+                strictResolution = if (config.strict) deviceInfo.resolutionBits else 0
             )
             if (!stream.isReady) {
                 Log.e(TAG, "USB stream recreation failed after reopen")
@@ -868,9 +926,11 @@ class UsbAudioSink(
         // anywhere. setSampleRate()'s own KDoc describes exactly this failure (a
         // 48 kHz track shown as 44.1 kHz on a Gustard X16), so refuse to play it.
         val readback = usbAudioDevice.readSampleRate()
-        if (readback > 0 && readback != sampleRate) {
-            Log.e(TAG, "Step 3: DAC reports $readback Hz but $sampleRate Hz was requested — " +
-                    "abandoning bit-perfect rather than streaming at the wrong rate")
+        val negotiated = UsbOutput(sampleRate, readback, deviceInfo.channels, bitDepth, deviceInfo.resolutionBits)
+        val problem = negotiated.setupError(channelCount)
+        if (problem != null && (config.strict || (readback > 0 && readback != sampleRate))) {
+            outputFailure = problem
+            Log.e(TAG, problem)
             stream.release()
             usbAudioDevice.closeDevice()
             return
@@ -906,7 +966,10 @@ class UsbAudioSink(
             return
         }
 
+        output = negotiated
+        outputFailure = null
         usbAudioStream = stream
+        updateUsbMute()
         currentSampleRate = sampleRate
         currentChannelCount = channelCount
         muteDelegateIfNeeded()
@@ -975,7 +1038,7 @@ class UsbAudioSink(
                     // Verify FLAC sample rate matches USB stream — prevents distortion
                     // when ExoPlayer's queue and onMediaItemTransition disagree about
                     // which track is playing (e.g., cross-album Recently Played lists).
-                    if (engine.getSampleRate() != currentSampleRate) {
+                    if (engine.getSampleRate() != currentSampleRate || engine.getChannels() != currentChannelCount) {
                         Log.w(TAG, "Rate mismatch: FLAC=${engine.getSampleRate()} USB=$currentSampleRate" +
                                 " — falling back to ExoPlayer pipeline")
                         engine.stop()
@@ -1088,6 +1151,7 @@ class UsbAudioSink(
     private fun releaseUsbStream(skipDrain: Boolean = false) {
         val stream = usbAudioStream ?: return
         usbAudioStream = null
+        output = null
         onDriverOwnsUsbDeviceChanged?.invoke(false)
 
         // Stop USB stream FIRST — sets ctx->running=false, which unblocks

@@ -3,7 +3,7 @@ plugins {
 }
 
 android {
-    namespace = "com.example.usbclaimprobe"
+    namespace = "com.antoxa78.usbclaimprobe"
     compileSdk {
         version = release(37) {
             minorApiLevel = 1
@@ -11,7 +11,7 @@ android {
     }
 
     defaultConfig {
-        applicationId = "com.example.usbclaimprobe"
+        applicationId = "com.antoxa78.usbclaimprobe"
         minSdk = 28
         targetSdk = 36
         versionCode = 1

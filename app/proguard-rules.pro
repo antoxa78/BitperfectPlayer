@@ -24,10 +24,10 @@
 -keep class okio.** { *; }
 
 # ── Keep BuildConfig ─────────────────────────────────────────────────────────
--keep class com.example.bitperfectplayer.BuildConfig { *; }
+-keep class com.antoxa78.bitperfectplayer.BuildConfig { *; }
 
 # ── Keep our own app classes ─────────────────────────────────────────────────
--keep class com.example.bitperfectplayer.** { *; }
+-keep class com.antoxa78.bitperfectplayer.** { *; }
 
 # ── Suppress common library warnings ─────────────────────────────────────────
 -dontwarn org.slf4j.**

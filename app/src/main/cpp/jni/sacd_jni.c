@@ -95,14 +95,14 @@ static jstring album_info_to_json(JNIEnv *env, const sacd_album_info_t *info)
 }
 
 JNIEXPORT jstring JNICALL
-Java_com_example_bitperfectplayer_SacdBridge_nativeLibraryVersion(JNIEnv *env, jobject thiz)
+Java_com_antoxa78_bitperfectplayer_SacdBridge_nativeLibraryVersion(JNIEnv *env, jobject thiz)
 {
     (void)thiz;
     return (*env)->NewStringUTF(env, "sacd-pcm-android-v0.1");
 }
 
 JNIEXPORT jstring JNICALL
-Java_com_example_bitperfectplayer_SacdBridge_nativeAlbumInfo(JNIEnv *env, jobject thiz,
+Java_com_antoxa78_bitperfectplayer_SacdBridge_nativeAlbumInfo(JNIEnv *env, jobject thiz,
                                                               jstring jIsoPath, jint jArea)
 {
     (void)thiz;
@@ -168,7 +168,7 @@ static int write_int24(FILE *f, float sample)
 #define DECODE_CHUNK_FRAMES 16384
 
 JNIEXPORT jstring JNICALL
-Java_com_example_bitperfectplayer_SacdBridge_nativeDecodeTrackToWav(
+Java_com_antoxa78_bitperfectplayer_SacdBridge_nativeDecodeTrackToWav(
     JNIEnv *env, jobject thiz, jstring jIsoPath, jint jArea, jint jTrack,
     jint jOutHz, jstring jWavPath)
 {
@@ -294,7 +294,7 @@ static int jni_resolve_reader_methods(JNIEnv *env)
     int ok;
     pthread_mutex_lock(&g_mid_lock);
     if (!g_mid_read || !g_mid_length) {
-        jclass cls = (*env)->FindClass(env, "com/example/bitperfectplayer/SacdRandomAccess");
+        jclass cls = (*env)->FindClass(env, "com/antoxa78/bitperfectplayer/SacdRandomAccess");
         if (cls) {
             g_mid_read   = (*env)->GetMethodID(env, cls, "read", "(J[BI)I");
             g_mid_length = (*env)->GetMethodID(env, cls, "length", "()J");
@@ -415,7 +415,7 @@ static int ctx_bytes(jni_sacd_ctx_t *ctx, size_t n)
 }
 
 JNIEXPORT jlong JNICALL
-Java_com_example_bitperfectplayer_SacdBridge_nativeOpenSacd(JNIEnv *env, jobject thiz,
+Java_com_antoxa78_bitperfectplayer_SacdBridge_nativeOpenSacd(JNIEnv *env, jobject thiz,
                                                             jobject jReader, jint jArea,
                                                             jint jTrack, jint jOutHz)
 {
@@ -439,7 +439,7 @@ Java_com_example_bitperfectplayer_SacdBridge_nativeOpenSacd(JNIEnv *env, jobject
 }
 
 JNIEXPORT jbyteArray JNICALL
-Java_com_example_bitperfectplayer_SacdBridge_nativeSacdReadInt24(JNIEnv *env, jobject thiz,
+Java_com_antoxa78_bitperfectplayer_SacdBridge_nativeSacdReadInt24(JNIEnv *env, jobject thiz,
     jlong handle, jint jMaxFrames)
 {
     (void)thiz;
@@ -479,7 +479,7 @@ Java_com_example_bitperfectplayer_SacdBridge_nativeSacdReadInt24(JNIEnv *env, jo
 }
 
 JNIEXPORT jbyteArray JNICALL
-Java_com_example_bitperfectplayer_SacdBridge_nativeSacdReadFloat(JNIEnv *env, jobject thiz,
+Java_com_antoxa78_bitperfectplayer_SacdBridge_nativeSacdReadFloat(JNIEnv *env, jobject thiz,
     jlong handle, jint jMaxFrames)
 {
     (void)thiz;
@@ -512,7 +512,7 @@ Java_com_example_bitperfectplayer_SacdBridge_nativeSacdReadFloat(JNIEnv *env, jo
  * Returns frames written, 0 at end of track, -1 on a (retryable) error.
  */
 JNIEXPORT jint JNICALL
-Java_com_example_bitperfectplayer_SacdBridge_nativeSacdReadFloatInto(JNIEnv *env, jobject thiz,
+Java_com_antoxa78_bitperfectplayer_SacdBridge_nativeSacdReadFloatInto(JNIEnv *env, jobject thiz,
     jlong handle, jbyteArray jOut)
 {
     (void)thiz;
@@ -533,7 +533,7 @@ Java_com_example_bitperfectplayer_SacdBridge_nativeSacdReadFloatInto(JNIEnv *env
 }
 
 JNIEXPORT jint JNICALL
-Java_com_example_bitperfectplayer_SacdBridge_nativeSacdSeek(JNIEnv *env, jobject thiz,
+Java_com_antoxa78_bitperfectplayer_SacdBridge_nativeSacdSeek(JNIEnv *env, jobject thiz,
                                                             jlong handle, jlong jFrame)
 {
     (void)env; (void)thiz;
@@ -543,7 +543,7 @@ Java_com_example_bitperfectplayer_SacdBridge_nativeSacdSeek(JNIEnv *env, jobject
 }
 
 JNIEXPORT void JNICALL
-Java_com_example_bitperfectplayer_SacdBridge_nativeSacdClose(JNIEnv *env, jobject thiz,
+Java_com_antoxa78_bitperfectplayer_SacdBridge_nativeSacdClose(JNIEnv *env, jobject thiz,
                                                              jlong handle)
 {
     (void)thiz;
@@ -554,7 +554,7 @@ Java_com_example_bitperfectplayer_SacdBridge_nativeSacdClose(JNIEnv *env, jobjec
 }
 
 JNIEXPORT jint JNICALL
-Java_com_example_bitperfectplayer_SacdBridge_nativeSacdOutRate(JNIEnv *env, jobject thiz,
+Java_com_antoxa78_bitperfectplayer_SacdBridge_nativeSacdOutRate(JNIEnv *env, jobject thiz,
                                                                jlong handle)
 {
     (void)env; (void)thiz;
@@ -563,7 +563,7 @@ Java_com_example_bitperfectplayer_SacdBridge_nativeSacdOutRate(JNIEnv *env, jobj
 }
 
 JNIEXPORT jint JNICALL
-Java_com_example_bitperfectplayer_SacdBridge_nativeSacdChannels(JNIEnv *env, jobject thiz,
+Java_com_antoxa78_bitperfectplayer_SacdBridge_nativeSacdChannels(JNIEnv *env, jobject thiz,
                                                                 jlong handle)
 {
     (void)env; (void)thiz;
@@ -572,7 +572,7 @@ Java_com_example_bitperfectplayer_SacdBridge_nativeSacdChannels(JNIEnv *env, job
 }
 
 JNIEXPORT jlong JNICALL
-Java_com_example_bitperfectplayer_SacdBridge_nativeSacdTotalFrames(JNIEnv *env, jobject thiz,
+Java_com_antoxa78_bitperfectplayer_SacdBridge_nativeSacdTotalFrames(JNIEnv *env, jobject thiz,
                                                                    jlong handle)
 {
     (void)env; (void)thiz;
@@ -581,7 +581,7 @@ Java_com_example_bitperfectplayer_SacdBridge_nativeSacdTotalFrames(JNIEnv *env, 
 }
 
 JNIEXPORT jlong JNICALL
-Java_com_example_bitperfectplayer_SacdBridge_nativeSacdDurationMs(JNIEnv *env, jobject thiz,
+Java_com_antoxa78_bitperfectplayer_SacdBridge_nativeSacdDurationMs(JNIEnv *env, jobject thiz,
                                                                   jlong handle)
 {
     (void)env; (void)thiz;
@@ -590,7 +590,7 @@ Java_com_example_bitperfectplayer_SacdBridge_nativeSacdDurationMs(JNIEnv *env, j
 }
 
 JNIEXPORT jstring JNICALL
-Java_com_example_bitperfectplayer_SacdBridge_nativeAlbumInfoReader(
+Java_com_antoxa78_bitperfectplayer_SacdBridge_nativeAlbumInfoReader(
     JNIEnv *env, jobject thiz, jobject jReader, jint jArea)
 {
     (void)thiz;
@@ -612,7 +612,7 @@ Java_com_example_bitperfectplayer_SacdBridge_nativeAlbumInfoReader(
 /* ── DoP (DSD over PCM) for SACD ISOs ─────────────────────────────────── */
 
 JNIEXPORT jint JNICALL
-Java_com_example_bitperfectplayer_SacdBridge_nativeSacdSetDop(JNIEnv *env, jobject thiz,
+Java_com_antoxa78_bitperfectplayer_SacdBridge_nativeSacdSetDop(JNIEnv *env, jobject thiz,
                                                               jlong handle, jboolean enable)
 {
     (void)env; (void)thiz;
@@ -622,7 +622,7 @@ Java_com_example_bitperfectplayer_SacdBridge_nativeSacdSetDop(JNIEnv *env, jobje
 }
 
 JNIEXPORT jbyteArray JNICALL
-Java_com_example_bitperfectplayer_SacdBridge_nativeSacdReadDop24(JNIEnv *env, jobject thiz,
+Java_com_antoxa78_bitperfectplayer_SacdBridge_nativeSacdReadDop24(JNIEnv *env, jobject thiz,
                                                                  jlong handle, jint jMaxFrames)
 {
     (void)thiz;
@@ -648,7 +648,7 @@ Java_com_example_bitperfectplayer_SacdBridge_nativeSacdReadDop24(JNIEnv *env, jo
 /* DoP into the caller's reusable byte[] (packed 24-bit LE, 3 bytes per
  * channel sample). Returns frames, 0 at end of track, -1 on error. */
 JNIEXPORT jint JNICALL
-Java_com_example_bitperfectplayer_SacdBridge_nativeSacdReadDop24Into(JNIEnv *env, jobject thiz,
+Java_com_antoxa78_bitperfectplayer_SacdBridge_nativeSacdReadDop24Into(JNIEnv *env, jobject thiz,
                                                                      jlong handle, jbyteArray jOut)
 {
     (void)thiz;
@@ -680,7 +680,7 @@ typedef struct {
 } jni_dsd_conv_t;
 
 JNIEXPORT jlong JNICALL
-Java_com_example_bitperfectplayer_SacdBridge_nativeDsdConvCreate(JNIEnv *env, jobject thiz,
+Java_com_antoxa78_bitperfectplayer_SacdBridge_nativeDsdConvCreate(JNIEnv *env, jobject thiz,
                                                                  jint channels, jint dsdRate,
                                                                  jint outHz)
 {
@@ -702,7 +702,7 @@ Java_com_example_bitperfectplayer_SacdBridge_nativeDsdConvCreate(JNIEnv *env, jo
 }
 
 JNIEXPORT jint JNICALL
-Java_com_example_bitperfectplayer_SacdBridge_nativeDsdConvOutHz(JNIEnv *env, jobject thiz,
+Java_com_antoxa78_bitperfectplayer_SacdBridge_nativeDsdConvOutHz(JNIEnv *env, jobject thiz,
                                                                 jlong handle)
 {
     (void)env; (void)thiz;
@@ -741,7 +741,7 @@ static long dsd_conv_run(JNIEnv *env, jni_dsd_conv_t *j, jbyteArray src, jint by
 /* src: channel-interleaved, MSB-first DSD bytes (bytesPerChannel per channel).
  * Returns interleaved float32 PCM bytes (native order); NULL on error. */
 JNIEXPORT jbyteArray JNICALL
-Java_com_example_bitperfectplayer_SacdBridge_nativeDsdConvProcess(JNIEnv *env, jobject thiz,
+Java_com_antoxa78_bitperfectplayer_SacdBridge_nativeDsdConvProcess(JNIEnv *env, jobject thiz,
                                                                   jlong handle, jbyteArray src,
                                                                   jint bytesPerChannel)
 {
@@ -760,7 +760,7 @@ Java_com_example_bitperfectplayer_SacdBridge_nativeDsdConvProcess(JNIEnv *env, j
 /* Same as nativeDsdConvProcess but writes into the caller's reusable byte[]
  * (sized with nativeDsdConvMaxOutBytes). Returns bytes written, -1 on error. */
 JNIEXPORT jint JNICALL
-Java_com_example_bitperfectplayer_SacdBridge_nativeDsdConvProcessInto(JNIEnv *env, jobject thiz,
+Java_com_antoxa78_bitperfectplayer_SacdBridge_nativeDsdConvProcessInto(JNIEnv *env, jobject thiz,
                                                                       jlong handle, jbyteArray src,
                                                                       jint bytesPerChannel,
                                                                       jbyteArray jOut)
@@ -779,7 +779,7 @@ Java_com_example_bitperfectplayer_SacdBridge_nativeDsdConvProcessInto(JNIEnv *en
 
 /* Upper bound of the output bytes for bytesPerChannel input bytes per channel. */
 JNIEXPORT jint JNICALL
-Java_com_example_bitperfectplayer_SacdBridge_nativeDsdConvMaxOutBytes(JNIEnv *env, jobject thiz,
+Java_com_antoxa78_bitperfectplayer_SacdBridge_nativeDsdConvMaxOutBytes(JNIEnv *env, jobject thiz,
                                                                       jlong handle,
                                                                       jint bytesPerChannel)
 {
@@ -791,7 +791,7 @@ Java_com_example_bitperfectplayer_SacdBridge_nativeDsdConvMaxOutBytes(JNIEnv *en
 }
 
 JNIEXPORT void JNICALL
-Java_com_example_bitperfectplayer_SacdBridge_nativeDsdConvReset(JNIEnv *env, jobject thiz,
+Java_com_antoxa78_bitperfectplayer_SacdBridge_nativeDsdConvReset(JNIEnv *env, jobject thiz,
                                                                 jlong handle)
 {
     (void)env; (void)thiz;
@@ -800,7 +800,7 @@ Java_com_example_bitperfectplayer_SacdBridge_nativeDsdConvReset(JNIEnv *env, job
 }
 
 JNIEXPORT void JNICALL
-Java_com_example_bitperfectplayer_SacdBridge_nativeDsdConvClose(JNIEnv *env, jobject thiz,
+Java_com_antoxa78_bitperfectplayer_SacdBridge_nativeDsdConvClose(JNIEnv *env, jobject thiz,
                                                                 jlong handle)
 {
     (void)env; (void)thiz;

@@ -192,7 +192,10 @@ class UsbAudioDevice private constructor(private val context: Context) {
                 altSettingCount++
 
                 // Look for endpoints in non-zero alt settings
-                if (iface.endpointCount > 0 && streamingInterface == null) {
+                if (streamingInterface == null && (0 until iface.endpointCount).any {
+                        val ep = iface.getEndpoint(it)
+                        ep.type == UsbConstants.USB_ENDPOINT_XFER_ISOC && ep.direction == UsbConstants.USB_DIR_OUT
+                    }) {
                     streamingInterface = iface
 
                     for (e in 0 until iface.endpointCount) {
@@ -252,7 +255,7 @@ class UsbAudioDevice private constructor(private val context: Context) {
         val zeroAlt = (0 until device.interfaceCount)
                 .map { device.getInterface(it) }
                 .firstOrNull { it.interfaceClass == UsbConstants.USB_CLASS_AUDIO &&
-                        it.interfaceSubclass == 2 && it.alternateSetting == 0 }
+                        it.interfaceSubclass == 2 && it.id == streamingInterface.id && it.alternateSetting == 0 }
         if (zeroAlt != null) {
             conn.setInterface(zeroAlt)
             Log.i(TAG, "Reset streaming to alt=0 (zero-bandwidth)")
@@ -284,7 +287,27 @@ class UsbAudioDevice private constructor(private val context: Context) {
         clockTopology = topo
         val clockSourceId = topo?.let { resolveClockSource(conn, it, interfaceId) } ?: -1
         activeClockSourceId = clockSourceId
-        val (bestAlt, bestBits) = parseBestAltSetting(conn)
+        val formats = pcmFormats(conn.rawDescriptors ?: byteArrayOf(), interfaceId)
+        val best = formats.maxWithOrNull(compareBy({ it.resolution }, { it.containerBits }))
+        // Keep the legacy best-effort selection for incomplete USB descriptors.
+        val (bestAlt, bestBits) = if (best == null) parseBestAltSetting(conn, interfaceId) else {
+            parsedAltSettings = formats.map { it.alt to it.containerBits }
+            best.alt to best.containerBits
+        }
+        // The widest alt often uses a different packet size or endpoint than alt 1.
+        val selected = (0 until device.interfaceCount).map { device.getInterface(it) }
+            .firstOrNull { it.id == interfaceId && it.alternateSetting == bestAlt }
+        if (selected != null) {
+            endpointFeedback = -1
+            for (e in 0 until selected.endpointCount) {
+                val ep = selected.getEndpoint(e)
+                if (ep.type != UsbConstants.USB_ENDPOINT_XFER_ISOC) continue
+                if (ep.direction == UsbConstants.USB_DIR_OUT) {
+                    endpointOut = ep.address
+                    maxPacketSize = ep.maxPacketSize
+                } else endpointFeedback = ep.address
+            }
+        }
         val idleRate = parseLowestSampleRate(conn)
         if (idleRate > 0) defaultIdleRate = idleRate
         Log.i(TAG, "Auto-detected: clockSourceId=0x${clockSourceId.toString(16)}, " +
@@ -301,7 +324,9 @@ class UsbAudioDevice private constructor(private val context: Context) {
                 altSettingCount = altSettingCount,
                 clockSourceId = clockSourceId,
                 bestAltSetting = bestAlt,
-                bestBitDepth = bestBits
+                bestBitDepth = bestBits,
+                resolutionBits = best?.resolution ?: 0,
+                channels = best?.channels ?: 0
         )
         cachedDeviceInfo = info
         return info
@@ -535,7 +560,7 @@ class UsbAudioDevice private constructor(private val context: Context) {
     /** Parsed alt setting: (altNumber, container bits = bSubslotSize * 8) */
     private var parsedAltSettings: List<Pair<Int, Int>> = emptyList()
 
-    private fun parseBestAltSetting(conn: UsbDeviceConnection): Pair<Int, Int> {
+    private fun parseBestAltSetting(conn: UsbDeviceConnection, interfaceId: Int): Pair<Int, Int> {
         val raw = conn.rawDescriptors ?: return Pair(1, 16)
         val altSettings = mutableListOf<Pair<Int, Int>>()
 
@@ -558,7 +583,8 @@ class UsbAudioDevice private constructor(private val context: Context) {
                 val bInterfaceClass = raw[i + 5].toInt() and 0xFF
                 val bInterfaceSubClass = raw[i + 6].toInt() and 0xFF
                 val bAlternateSetting = raw[i + 3].toInt() and 0xFF
-                inAudioStreaming = (bInterfaceClass == 1 && bInterfaceSubClass == 2)
+                inAudioStreaming = (bInterfaceClass == 1 && bInterfaceSubClass == 2 &&
+                    (raw[i + 2].toInt() and 0xff) == interfaceId)
                 if (inAudioStreaming) currentAlt = bAlternateSetting
             }
 
@@ -1146,6 +1172,7 @@ class UsbAudioDevice private constructor(private val context: Context) {
             val iface = device.getInterface(i)
             if (iface.interfaceClass == UsbConstants.USB_CLASS_AUDIO &&
                 iface.interfaceSubclass == 2 &&
+                iface.id == claimedInterface?.id &&
                 iface.alternateSetting == altSetting) {
                 val result = conn.setInterface(iface)
                 Log.i(TAG, "setAltSetting($altSetting) via Java API: $result " +

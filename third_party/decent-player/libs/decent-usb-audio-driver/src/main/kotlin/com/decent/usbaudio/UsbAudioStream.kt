@@ -41,7 +41,8 @@ class UsbAudioStream(
         sampleRate: Int,
         channelCount: Int,
         bitDepth: Int,
-        maxPacketSize: Int
+        maxPacketSize: Int,
+        strictResolution: Int = 0
 ) {
 
     /** Native UsbAudioContext pointer. Exposed for NativeAudioEngine which
@@ -53,7 +54,7 @@ class UsbAudioStream(
     init {
         nativeHandle = nativeUsbAudioCreate(
                 fd, interfaceId, endpointOut, endpointFeedback,
-                sampleRate, channelCount, bitDepth, maxPacketSize
+                sampleRate, channelCount, bitDepth, maxPacketSize, strictResolution
         )
         if (nativeHandle == 0L) {
             Log.e(TAG, "nativeUsbAudioCreate returned 0 — check logcat for native errors")
@@ -77,6 +78,10 @@ class UsbAudioStream(
     val framesWritten: Long
         @Synchronized
         get() = if (nativeHandle != 0L) nativeGetFramesWritten(nativeHandle) else 0L
+
+    @Synchronized fun setMute(muted: Boolean, dop: Boolean) {
+        if (nativeHandle != 0L) nativeSetMute(nativeHandle, muted, dop)
+    }
 
     /**
      * Select alternate setting on the USB streaming interface.
@@ -200,7 +205,7 @@ class UsbAudioStream(
 
     private external fun nativeUsbAudioCreate(
             fd: Int, interfaceId: Int, endpointOut: Int, endpointFeedback: Int,
-            sampleRate: Int, channelCount: Int, bitDepth: Int, maxPacketSize: Int
+            sampleRate: Int, channelCount: Int, bitDepth: Int, maxPacketSize: Int, strictResolution: Int
     ): Long
 
     private external fun nativeUsbAudioSetAltSetting(handle: Long, altSetting: Int): Boolean
@@ -210,6 +215,7 @@ class UsbAudioStream(
     private external fun nativeUsbAudioWriteRaw(handle: Long, pcmBuffer: ByteArray, inputBitDepth: Int)
     private external fun nativeUsbAudioStop(handle: Long)
     private external fun nativeFlush(handle: Long)
+    private external fun nativeSetMute(handle: Long, muted: Boolean, dop: Boolean)
     private external fun nativeFinish(handle: Long)
     private external fun nativeHasWriteError(handle: Long): Boolean
     private external fun nativeDrainUrbs(handle: Long, discardPending: Boolean): Int
