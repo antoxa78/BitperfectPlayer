@@ -257,13 +257,23 @@ class MainFragment : BrowseSupportFragment() {
             override fun createShadowOverlayOptions(): androidx.leanback.widget.ShadowOverlayHelper.Options =
                 androidx.leanback.widget.ShadowOverlayHelper.Options().roundedCornerRadius(cardRadiusPx)
         })
-        val cardPresenter = CardPresenter { item ->
-            if (item.mediaId.startsWith("smb://")) {
-                handleSmbSelection(item.mediaId)
-            } else if (item.mediaId.startsWith("content://") || item.mediaId.startsWith("file://")) {
-                showFolderPlaylistOptions(item.mediaId, item.mediaMetadata.title.toString())
-            }
-        }
+        val cardPresenter = CardPresenter(
+            onLongClickListener = { item ->
+                if (item.mediaId.startsWith("smb://")) {
+                    handleSmbSelection(item.mediaId)
+                } else if (item.mediaId.startsWith("content://") || item.mediaId.startsWith("file://")) {
+                    showFolderPlaylistOptions(item.mediaId, item.mediaMetadata.title.toString())
+                }
+            },
+            // Polled by the Now Playing card's progress bar while it is bound;
+            // null (bar hidden) for radio/unknown duration.
+            progressProvider = {
+                val controller = (activity as? MainActivity)?.getController()
+                val duration = controller?.duration ?: 0L
+                if (controller == null || duration <= 0L) null
+                else controller.currentPosition.toFloat() / duration.toFloat()
+            },
+        )
 
         // Section: Now Playing Controls
         controlsAdapter = ArrayObjectAdapter(cardPresenter)
@@ -542,6 +552,9 @@ class MainFragment : BrowseSupportFragment() {
         }
 
         val nowPlayingId = if (isPlaying) "action:NOW_PLAYING:$title" else "action:NOW_PAUSED:$title"
+        // Embedded cover for the card, same source NowPlayingActivity checks first.
+        val artworkData = controller?.mediaMetadata?.artworkData
+            ?: currentItem?.mediaMetadata?.artworkData
         controlsAdapter.add(
             MediaItem.Builder()
                 .setMediaId(nowPlayingId)
@@ -549,6 +562,11 @@ class MainFragment : BrowseSupportFragment() {
                     MediaMetadata.Builder()
                         .setTitle("NOW: $title")
                         .setSubtitle(subtitle)
+                        .apply {
+                            artworkData?.let {
+                                setArtworkData(it, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
+                            }
+                        }
                         .build()
                 )
                 .build()

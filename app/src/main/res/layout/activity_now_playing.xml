@@ -71,16 +71,36 @@
 
             <!-- Track position; wraps to a second line when the brand mark beside
                  it leaves too little width (see fitHeaderBesideBrand). -->
-            <TextView
-                android:id="@+id/text_playlist_pos"
+            <LinearLayout
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="TRACK 0 OF 0"
-                android:textColor="@color/text_secondary"
-                android:textSize="12sp"
-                android:fontFamily="sans-serif-medium"
-                android:letterSpacing="0.18"
-                android:maxLines="2" />
+                android:orientation="horizontal"
+                android:gravity="center_vertical">
+
+                <TextView
+                    android:id="@+id/text_playlist_pos"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="TRACK 0 OF 0"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="12sp"
+                    android:fontFamily="sans-serif-medium"
+                    android:letterSpacing="0.18"
+                    android:maxLines="2" />
+
+                <!-- Signal honesty badge (BIT-PERFECT / RESAMPLED), styled and
+                     shown/hidden in code from PlaybackService.signalBadge(). -->
+                <TextView
+                    android:id="@+id/text_signal_badge"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="14dp"
+                    android:textSize="12sp"
+                    android:fontFamily="sans-serif-medium"
+                    android:letterSpacing="0.12"
+                    android:maxLines="1"
+                    android:visibility="gone" />
+            </LinearLayout>
 
             <androidx.appcompat.widget.AppCompatTextView
                 android:id="@+id/text_title"

@@ -27,6 +27,32 @@ class SignalPathTest {
         assertEquals("DSD64 DoP · 176400 Hz · 24-bit · 2 ch", SignalPath.source(dsD))
     }
 
+    @Test fun badgeOnlyClaimsWhatIsVerified() {
+        fun badge(mode: Int, usb: Boolean = false, android: Boolean? = null,
+                  active: Boolean = true, strictFailure: Boolean = false,
+                  reconnecting: Boolean = false) =
+            SignalPath.badge(mode, active, usb, android, strictFailure, reconnecting)
+
+        // USB driver actually holding the DAC is bit-perfect; falling back is not.
+        assertEquals(SignalPath.Badge.BIT_PERFECT, badge(AudioOutputModes.USB, usb = true))
+        assertEquals(SignalPath.Badge.RESAMPLED, badge(AudioOutputModes.USB, usb = false))
+        // Strict USB never falls back: no driver yet means still verifying, no badge.
+        assertEquals(SignalPath.Badge.BIT_PERFECT, badge(AudioOutputModes.STRICT_USB, usb = true))
+        assertNull(badge(AudioOutputModes.STRICT_USB, usb = false))
+        // Android preference: accepted / refused / not known yet.
+        assertEquals(SignalPath.Badge.BIT_PERFECT,
+            badge(AudioOutputModes.BITPERFECT_ANDROID, android = true))
+        assertEquals(SignalPath.Badge.RESAMPLED,
+            badge(AudioOutputModes.BITPERFECT_ANDROID, android = false))
+        assertNull(badge(AudioOutputModes.BITPERFECT_ANDROID, android = null))
+        // Standard Android always goes through the mixer.
+        assertEquals(SignalPath.Badge.RESAMPLED, badge(AudioOutputModes.STANDARD_ANDROID))
+        // Inactive, stopped-strict and reconnecting states show nothing.
+        assertNull(badge(AudioOutputModes.USB, usb = true, active = false))
+        assertNull(badge(AudioOutputModes.STRICT_USB, usb = true, strictFailure = true))
+        assertNull(badge(AudioOutputModes.USB, usb = true, reconnecting = true))
+    }
+
     @Test fun signalPathReportsMissingResolverAsUnavailable() {
         val empty = androidx.media3.common.Tracks.EMPTY
         assertNull(SignalPath.selectedAudio(empty))

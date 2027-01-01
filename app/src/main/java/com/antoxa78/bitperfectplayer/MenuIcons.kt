@@ -133,9 +133,9 @@ internal abstract class CardIconDrawable(private val backdrop: Boolean) : Drawab
 
     companion object {
         /** Backdrop circle opacity relative to the tint colour (0-255). */
-        const val BACKDROP_ALPHA = 51
+        const val BACKDROP_ALPHA = 77
         /** Glyph size as a fraction of the icon square, with and without the backdrop. */
-        const val GLYPH_ON_BACKDROP = 0.6f
+        const val GLYPH_ON_BACKDROP = 0.66f
         const val GLYPH_ALONE = 0.72f
     }
 }

@@ -94,6 +94,7 @@ class NowPlayingActivity : BaseActivity() {
     private lateinit var textArtist: TextView
     private lateinit var textAlbum: TextView
     private lateinit var textPlaylistPos: TextView
+    private lateinit var textSignalBadge: TextView
     private lateinit var textBitrate: TextView
     private lateinit var textCurrentTime: TextView
     private lateinit var textTotalTime: TextView
@@ -205,6 +206,7 @@ class NowPlayingActivity : BaseActivity() {
         textArtist       = findViewById(R.id.text_artist)
         textAlbum        = findViewById(R.id.text_album)
         textPlaylistPos  = findViewById(R.id.text_playlist_pos)
+        textSignalBadge  = findViewById(R.id.text_signal_badge)
         textPlaylistPos.ellipsize = android.text.TextUtils.TruncateAt.END
         textBitrate      = findViewById(R.id.text_bitrate)
         textCurrentTime  = findViewById(R.id.text_current_time)
@@ -799,6 +801,7 @@ class NowPlayingActivity : BaseActivity() {
         else textAlbum.visibility = android.view.View.INVISIBLE
 
         updateHeaderLine()
+        updateSignalBadge(queueEmpty)
 
         // Zero the transport when the queue is empty; the progress runnable also
         // stops itself in that state rather than showing an unknown-duration "∞".
@@ -868,6 +871,42 @@ class NowPlayingActivity : BaseActivity() {
             "TRACK 0 OF 0".replace(' ', '\u00A0')
         }
         if (textPlaylistPos.text.toString() != text) textPlaylistPos.text = text
+    }
+
+    /**
+     * The BIT-PERFECT / RESAMPLED badge beside the track position. The verdict
+     * comes from PlaybackService.signalBadge() — the same live facts as the
+     * Signal Path dialog — and the badge hides itself whenever the path is
+     * inactive or unverified, rather than guessing. Green is fixed (not the
+     * theme accent, which may itself be amber/red); amber means resampled.
+     */
+    private fun updateSignalBadge(queueEmpty: Boolean) {
+        val badge = if (queueEmpty) null else PlaybackService.instance?.signalBadge()
+        if (badge == null) {
+            textSignalBadge.visibility = android.view.View.GONE
+            return
+        }
+        val density = resources.displayMetrics.density
+        val color = when (badge) {
+            SignalPath.Badge.BIT_PERFECT -> 0xFF00E676.toInt()
+            SignalPath.Badge.RESAMPLED -> 0xFFFFB300.toInt()
+        }
+        textSignalBadge.text = when (badge) {
+            SignalPath.Badge.BIT_PERFECT -> "BIT-PERFECT"
+            SignalPath.Badge.RESAMPLED -> "RESAMPLED"
+        }
+        textSignalBadge.setTextColor(color)
+        textSignalBadge.background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 999f
+            setColor(ColorUtils.setAlphaComponent(color, 0x26))
+            setStroke((1f * density).toInt().coerceAtLeast(1),
+                ColorUtils.setAlphaComponent(color, 0x99))
+        }
+        val padH = (10f * density).toInt()
+        val padV = (3f * density).toInt()
+        textSignalBadge.setPadding(padH, padV, padH, padV)
+        textSignalBadge.visibility = android.view.View.VISIBLE
     }
 
     /**

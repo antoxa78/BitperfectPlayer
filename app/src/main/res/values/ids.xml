@@ -2,4 +2,6 @@
 <resources>
     <!-- CardPresenter: ColorThemes.Theme a card was bound with (for its focus colour). -->
     <item name="card_theme_tag" type="id" />
+    <!-- CardPresenter: track progress bar along the Now Playing card's bottom edge. -->
+    <item name="card_progress" type="id" />
 </resources>

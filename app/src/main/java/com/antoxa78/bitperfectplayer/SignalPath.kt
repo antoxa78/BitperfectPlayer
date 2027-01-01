@@ -41,6 +41,46 @@ internal object SignalPath {
         })
     }
 
+    /** Honesty badge for Now Playing; null = do not show one. */
+    enum class Badge { BIT_PERFECT, RESAMPLED }
+
+    /**
+     * Decides the badge from the same facts [PlaybackService.signalPath] reports —
+     * never from the selected mode alone, because the USB driver can fall back to
+     * the Android mixer and the Android bit-perfect preference can be refused.
+     *
+     * BIT_PERFECT only when the path is verified: the USB driver actually holds
+     * the DAC, or Android accepted the bit-perfect preference for this track.
+     * RESAMPLED when playback is known to go through the standard mixer: Standard
+     * Android mode, a USB mode that fell back, or a refused bit-perfect preference.
+     * Null while inactive, reconnecting, strict-USB is still verifying/stopped, or
+     * the mixer state is not known yet — an absent badge beats a guessed one.
+     */
+    fun badge(
+        mode: Int,
+        active: Boolean,
+        usbDriverActive: Boolean,
+        androidBitPerfect: Boolean?,
+        strictFailure: Boolean,
+        reconnecting: Boolean,
+    ): Badge? {
+        if (!active || reconnecting || strictFailure) return null
+        return when (mode) {
+            AudioOutputModes.USB, AudioOutputModes.STRICT_USB ->
+                if (usbDriverActive) Badge.BIT_PERFECT
+                // Strict mode never falls back: no driver yet means still verifying.
+                else if (mode == AudioOutputModes.STRICT_USB) null
+                else Badge.RESAMPLED
+            AudioOutputModes.BITPERFECT_ANDROID -> when (androidBitPerfect) {
+                true -> Badge.BIT_PERFECT
+                false -> Badge.RESAMPLED
+                null -> null
+            }
+            AudioOutputModes.STANDARD_ANDROID -> Badge.RESAMPLED
+            else -> null
+        }
+    }
+
     fun selectedAudio(tracks: Tracks): Format? {
         for (group in tracks.groups) {
             if (group.type != C.TRACK_TYPE_AUDIO || !group.isSelected) continue

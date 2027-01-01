@@ -54,16 +54,19 @@ internal object ColorThemes {
         val sidebar: Int = if (pureBlack) 0xFF111111.toInt() else blend(this.base, accent, 0.16f)
 
         /** Card title area, at rest and when the card has focus. */
-        val cardInfo: Int = if (pureBlack) 0xFF161616.toInt() else blend(this.base, accent, 0.10f)
+        // Card surfaces sit well clear of the near-black page background: at the old
+        // blend ratios the cards read as dark grey on black from across the room and
+        // the focused card differed from its neighbours only by the zoom.
+        val cardInfo: Int = if (pureBlack) 0xFF1E1E1E.toInt() else blend(this.base, accent, 0.16f)
         val cardInfoFocused: Int =
-            if (pureBlack) blend(0xFF1C1C1C.toInt(), accent, 0.22f) else blend(this.base, accent, 0.30f)
+            if (pureBlack) blend(0xFF242424.toInt(), accent, 0.34f) else blend(this.base, accent, 0.42f)
 
         /** Card icon area: a soft vertical wash, lighter at the top. */
-        val cardImageTop: Int = if (pureBlack) 0xFF1F1F1F.toInt() else blend(this.base, accent, 0.18f)
-        val cardImageBottom: Int = if (pureBlack) 0xFF181818.toInt() else blend(this.base, accent, 0.11f)
+        val cardImageTop: Int = if (pureBlack) 0xFF2A2A2A.toInt() else blend(this.base, accent, 0.26f)
+        val cardImageBottom: Int = if (pureBlack) 0xFF222222.toInt() else blend(this.base, accent, 0.17f)
 
-        /** Card subtitle text: muted grey with a hint of the accent. */
-        val cardSubtitle: Int = blend(0xFFB4B4B4.toInt(), accent, 0.25f)
+        /** Card subtitle text: light grey with a hint of the accent, readable at TV distance. */
+        val cardSubtitle: Int = blend(0xFFD0D0D0.toInt(), accent, 0.20f)
 
         /** Icon/text colour drawn on top of a solid accent fill (dark on light accents). */
         val onAccent: Int =
@@ -213,12 +216,17 @@ internal object ColorThemes {
      */
     fun cardFocusRing(context: Context, theme: Theme, radiusPx: Float): Drawable {
         val dp = context.resources.displayMetrics.density
-        return GradientDrawable().apply {
+        fun ring(strokeDp: Float, color: Int) = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadius = radiusPx
             setColor(Color.TRANSPARENT)
-            setStroke((2.5f * dp).toInt().coerceAtLeast(2), theme.accent)
+            setStroke((strokeDp * dp).toInt().coerceAtLeast(2), color)
         }
+        // A soft accent halo outside a solid accent ring: the single thin ring was
+        // easy to lose against a bright cover or a light accent at couch distance.
+        val halo = ring(7f, theme.withAlpha(theme.accent, 0x59))
+        val solid = InsetDrawable(ring(3.5f, theme.accent), (3.5f * dp).toInt())
+        return LayerDrawable(arrayOf<Drawable>(halo, solid))
     }
 
     /**

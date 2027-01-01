@@ -832,6 +832,24 @@ class PlaybackService : MediaSessionService() {
         else if (active) append("Buffer: ${player.totalBufferedDuration.coerceAtLeast(0) / 1000} s")
     }.trimEnd()
 
+    /**
+     * Honesty badge for Now Playing, from the same live facts as [signalPath].
+     * Main thread. Null = show no badge (inactive, verifying, or unknown).
+     */
+    fun signalBadge(): SignalPath.Badge? {
+        val player = mediaSession?.player as? ExoPlayer ?: return null
+        val active = player.playbackState == Player.STATE_READY ||
+            player.playbackState == Player.STATE_BUFFERING
+        return SignalPath.badge(
+            mode = getAudioOutputMode(),
+            active = active,
+            usbDriverActive = usbAudioSink?.activeOutput != null,
+            androidBitPerfect = bitPerfectManager.lastTrackBitPerfect,
+            strictFailure = strictFailure != null,
+            reconnecting = reconnecting,
+        )
+    }
+
     /** See [outputPathLabel]. Main thread. */
     fun currentOutputPathLabel(isPlaying: Boolean): String {
         strictFailure?.let { return "Strict USB stopped · $it" }
