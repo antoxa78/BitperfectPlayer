@@ -836,7 +836,7 @@ class PlaybackService : MediaSessionService() {
      * Honesty badge for Now Playing, from the same live facts as [signalPath].
      * Main thread. Null = show no badge (inactive, verifying, or unknown).
      */
-    fun signalBadge(): SignalPath.Badge? {
+    internal fun signalBadge(): SignalPath.Badge? {
         val player = mediaSession?.player as? ExoPlayer ?: return null
         val active = player.playbackState == Player.STATE_READY ||
             player.playbackState == Player.STATE_BUFFERING
